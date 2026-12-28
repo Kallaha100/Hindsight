@@ -49,3 +49,5 @@ This runs the tests, builds the installer, signs it, uploads the code and publis
 - [FFmpeg](https://ffmpeg.org) (LGPL 3, `tools/FFMPEG-LICENSE.txt`), an unchanged build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), where its source and build scripts are. It is a separate program that you can replace with your own build.
 - [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT, `tools/DEEPFILTERNET-LICENSE.txt`)
 - [Tauri](https://tauri.app) and [Svelte](https://svelte.dev)
+
+Sound edits (`app/src/sound.js`, `curve` in `recorder/src/edit.rs`) are kept per part and track in seconds of the original clip, so they follow the footage. The two must stay the same, or the preview and the saved clip will differ.

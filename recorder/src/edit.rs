@@ -1,6 +1,6 @@
 //! Turns an edit into a new clip. The clips it is made from are never changed.
 use crate::ring::Kind;
-use crate::save::{finish, meta_dir, Clip, TrackInfo};
+use crate::save::{finish_from, meta_dir, Clip, TrackInfo};
 use crate::share::encode_with;
 use crate::video::auto_bitrate;
 use anyhow::{bail, Context, Result};
@@ -22,6 +22,114 @@ pub struct Segment {
     pub fade_in: f64,
     #[serde(default)]
     pub fade_out: f64,
+    /// Sound tracks that were cut or changed in volume, by track id. The others play as they are.
+    #[serde(default)]
+    pub audio: BTreeMap<String, Vec<Piece>>,
+}
+
+/// A stretch of one sound track that is heard, in seconds of its clip. Between pieces it is silent.
+#[derive(Deserialize, Clone, Debug)]
+pub struct Piece {
+    pub a: f64,
+    pub b: f64,
+    pub gain: f64,
+    pub fade_in: f64,
+    pub fade_out: f64,
+    /// Time and volume, joined by straight lines. Without any, `gain` counts.
+    pub points: Vec<(f64, f64)>,
+}
+
+impl Piece {
+    fn at(&self, t: f64) -> f64 {
+        let q = &self.points;
+        let level = match q.iter().position(|x| x.0 > t) {
+            _ if q.is_empty() => self.gain,
+            None => q[q.len() - 1].1,
+            Some(0) => q[0].1,
+            Some(k) => q[k - 1].1 + (q[k].1 - q[k - 1].1) * (t - q[k - 1].0) / (q[k].0 - q[k - 1].0).max(1e-6),
+        };
+        let len = self.b - self.a;
+        let (i, o) = fit(self.fade_in, self.fade_out, len);
+        let up = if i < NONE { 1.0 } else { (t - self.a) / i };
+        let down = if o < NONE { 1.0 } else { (len - (t - self.a)) / o };
+        level.clamp(0.0, 2.0) * up.min(down).clamp(0.0, 1.0)
+    }
+}
+
+/// Volume over time as straight lines from `from` to `to`. Must match `curve` in sound.js.
+fn curve(pieces: &[Piece], from: f64, to: f64) -> Vec<(f64, f64)> {
+    let mut blocks: Vec<(Option<&Piece>, f64, f64)> = vec![];
+    let mut at = from;
+    for p in pieces {
+        let (a, b) = (p.a.max(from), p.b.min(to));
+        if b - a < 1e-4 {
+            continue;
+        }
+        if a - at > 1e-4 {
+            blocks.push((None, at, a));
+        }
+        blocks.push((Some(p), a, b));
+        at = b;
+    }
+    if to - at > 1e-4 {
+        blocks.push((None, at, to));
+    }
+    let mut out: Vec<(f64, f64)> = vec![];
+    for (p, a, b) in blocks {
+        let f = |t: f64| p.map_or(0.0, |p| p.at(t));
+        let mut ts = vec![a, b];
+        if let Some(p) = p {
+            let (i, o) = fit(p.fade_in, p.fade_out, p.b - p.a);
+            ts.extend([p.a + i, p.b - o]);
+            ts.extend(p.points.iter().map(|x| x.0));
+            ts.retain(|t| *t >= a && *t <= b);
+            ts.sort_by(f64::total_cmp);
+            // A fade across a sloping line is bent, so follow it in small steps.
+            if !p.points.is_empty() && i + o > 0.0 {
+                let fine = ts.windows(2).flat_map(|w| (1..=8).map(move |n| w[0] + (w[1] - w[0]) * n as f64 / 8.0));
+                ts = std::iter::once(a).chain(fine).collect();
+            }
+        }
+        // Jumps take 5 ms, so they don't click.
+        if out.last().is_some_and(|l| (l.1 - f(a)).abs() > 1e-4) {
+            let t = (a + 0.005).min((a + b) / 2.0);
+            ts.retain(|x| *x > t);
+            ts.insert(0, t);
+        }
+        for t in ts {
+            if out.last().is_none_or(|l| t > l.0 + 1e-6) {
+                out.push((t, f(t)));
+            }
+        }
+    }
+    out
+}
+
+/// The same as a filter with a comma behind, for sound that begins at `start` in its clip.
+fn volume_line(pieces: Option<&Vec<Piece>>, start: f64, d: f64) -> Result<String> {
+    let Some(pieces) = pieces else { return Ok(String::new()) };
+    if pieces.len() > 1000 || pieces.iter().any(|p| p.points.len() > 1000 || ![p.a, p.b, p.gain].iter().chain(p.points.iter().flat_map(|x| [&x.0, &x.1])).all(|v| v.is_finite())) {
+        bail!("Invalid sound");
+    }
+    let c = curve(pieces, start, start + d);
+    if c.iter().all(|x| (x.1 - 1.0).abs() < 1e-4) {
+        return Ok(String::new());
+    }
+    // Halving the list each time keeps this quick, however many points there are.
+    fn tree(c: &[(f64, f64)], start: f64) -> String {
+        match c {
+            [] => "0".into(),
+            [a] => format!("{:.5}", a.1),
+            [a, b] if (a.1 - b.1).abs() < 1e-6 => format!("{:.5}", a.1),
+            [a, b] => format!("({:.5}+(t-{:.6})*{:.6})", a.1, a.0 - start, (b.1 - a.1) / (b.0 - a.0)),
+            _ => {
+                let m = c.len() / 2;
+                format!("if(lt(t,{:.6}),{},{})", c[m].0 - start, tree(&c[..=m], start), tree(&c[m..], start))
+            }
+        }
+    }
+    let v = tree(&c, start);
+    Ok(format!("aeval='val(0)*{v}|val(1)*{v}':c=same,"))
 }
 
 /// A picture the size of the finished video, shown from `start` to `end`.
@@ -269,7 +377,7 @@ pub fn build(e: &Edit, clips: &[Clip], cleaned: &BTreeMap<PathBuf, PathBuf>) -> 
                         format!("{main}:a:{}", x.stream)
                     };
                     let vol = e.volumes.get(&t.id).copied().unwrap_or(1.0).clamp(0.0, 2.0);
-                    writeln!(g, "[{from}]aresample=48000,aformat=channel_layouts=stereo:sample_fmts=fltp,asetpts=PTS-STARTPTS,volume={vol:.3},apad,atrim=end={d:.6},{}[s{i}x{k}];", sound_fades(s.fade_in, s.fade_out, d))?
+                    writeln!(g, "[{from}]aresample=48000,aformat=channel_layouts=stereo:sample_fmts=fltp,asetpts=PTS-STARTPTS,volume={vol:.3},apad,atrim=end={d:.6},{}{}[s{i}x{k}];", volume_line(s.audio.get(&t.id), start, d)?, sound_fades(s.fade_in, s.fade_out, d))?
                 }
                 None => writeln!(g, "anullsrc=r=48000:cl=stereo,atrim=end={d:.6},aformat=sample_fmts=fltp[s{i}x{k}];")?,
             }
@@ -410,7 +518,8 @@ pub fn export(dir: &Path, e: &Edit, clips: &[Clip], cancel: &AtomicBool, progres
         "" => "Edited clip",
         t => t,
     };
-    finish(dir, &part, title, job.seconds, job.size, job.fps, job.tracks)
+    let from: std::collections::BTreeSet<String> = e.segments.iter().filter_map(|s| Some(s.file.file_name()?.to_string_lossy().into_owned())).collect();
+    finish_from(dir, &part, title, job.seconds, job.size, job.fps, job.tracks, from.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -422,10 +531,10 @@ mod tests {
 
     fn clip(file: &str, tracks: &[(&str, Kind)]) -> Clip {
         let tracks = tracks.iter().enumerate().map(|(i, (n, k))| TrackInfo { stream: i + 1, id: n.to_string(), name: n.to_string(), kind: *k, cleaned: false, clean_percent: 100 }).collect();
-        Clip { file: file.into(), thumb: None, title: file.into(), created: String::new(), seconds: 10.0, width: 2560, height: 1440, fps: 30, tracks }
+        Clip { file: file.into(), thumb: None, title: file.into(), created: String::new(), seconds: 10.0, width: 2560, height: 1440, fps: 30, tracks, made_from: vec![] }
     }
     fn seg(file: &str, start: f64, end: f64) -> Segment {
-        Segment { file: file.into(), start, end, fade_in: 0.0, fade_out: 0.0 }
+        Segment { file: file.into(), start, end, fade_in: 0.0, fade_out: 0.0, audio: Default::default() }
     }
 
     #[test]
@@ -496,6 +605,25 @@ mod tests {
         }
         // Centre 0.6 at 2x is reached by zooming around 0.7; 0.9 is as far right as it goes.
         assert!(g.contains("iw*0.700000*") && g.contains("iw*1.000000*"));
+    }
+
+    #[test]
+    fn sound_can_be_cut_and_shaped_alone() {
+        let p = |a: f64, b: f64, points: Vec<(f64, f64)>| Piece { a, b, gain: 1.0, fade_in: 0.0, fade_out: 0.0, points };
+        let at = |c: &[(f64, f64)], t: f64| {
+            let k = c.iter().position(|x| x.0 >= t).unwrap();
+            if k == 0 { c[0].1 } else { c[k - 1].1 + (c[k].1 - c[k - 1].1) * (t - c[k - 1].0) / (c[k].0 - c[k - 1].0) }
+        };
+        // Silent from 3 to 4, then rising from 0 to 2 between 5 and 7.
+        let c = curve(&[p(0.0, 3.0, vec![]), p(4.0, 10.0, vec![(5.0, 0.0), (7.0, 2.0)])], 1.0, 9.0);
+        for (t, v) in [(1.0, 1.0), (2.9, 1.0), (3.01, 0.0), (3.9, 0.0), (4.5, 0.0), (6.0, 1.0), (8.0, 2.0)] {
+            assert!((at(&c, t) - v).abs() < 0.01, "{t}: {} {c:?}", at(&c, t));
+        }
+        assert_eq!((c[0].0, c[c.len() - 1].0), (1.0, 9.0));
+        // Untouched sound needs no filter, not even when it was split.
+        assert_eq!(volume_line(Some(&vec![p(0.0, 3.0, vec![]), p(3.0, 9.0, vec![])]), 0.0, 9.0).unwrap(), "");
+        assert!(volume_line(Some(&vec![]), 0.0, 9.0).unwrap().contains("val(0)*0"));
+        assert!(volume_line(Some(&vec![p(0.0, f64::NAN, vec![])]), 0.0, 9.0).is_err());
     }
 
     #[test]

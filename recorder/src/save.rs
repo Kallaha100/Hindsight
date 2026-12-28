@@ -36,6 +36,9 @@ pub struct Clip {
     pub height: u32,
     pub fps: u32,
     pub tracks: Vec<TrackInfo>,
+    /// File names of the clips this one was edited from. Empty for a recording.
+    #[serde(default)]
+    pub made_from: Vec<String>,
 }
 
 pub fn tool(name: &str) -> PathBuf {
@@ -207,6 +210,11 @@ pub fn save(sh: &Shared) -> Result<Clip> {
 
 /// Moves a finished video into the clips folder and adds its thumbnail and details.
 pub fn finish(dir: &Path, part: &Path, title: &str, seconds: f64, dims: (u32, u32), fps: u32, tracks: Vec<TrackInfo>) -> Result<Clip> {
+    finish_from(dir, part, title, seconds, dims, fps, tracks, vec![])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn finish_from(dir: &Path, part: &Path, title: &str, seconds: f64, dims: (u32, u32), fps: u32, tracks: Vec<TrackInfo>, made_from: Vec<String>) -> Result<Clip> {
     let meta = meta_dir(dir);
     fs::create_dir_all(&meta)?;
     let stamp = chrono::Local::now();
@@ -218,7 +226,7 @@ pub fn finish(dir: &Path, part: &Path, title: &str, seconds: f64, dims: (u32, u3
     fs::rename(part, &file)?;
     let thumb = meta.join(format!("{name}.jpg"));
     let thumb = thumbnail(&file, seconds, &thumb).is_ok().then_some(thumb);
-    let clip = Clip { file, thumb, title: title.into(), created: stamp.to_rfc3339(), seconds, width: dims.0, height: dims.1, fps, tracks };
+    let clip = Clip { file, thumb, title: title.into(), created: stamp.to_rfc3339(), seconds, width: dims.0, height: dims.1, fps, tracks, made_from };
     fs::write(meta.join(format!("{name}.json")), serde_json::to_vec_pretty(&clip)?)?;
     Ok(clip)
 }

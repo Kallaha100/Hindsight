@@ -1,5 +1,6 @@
 // Plays an edit: sound is scheduled exactly on the audio clock and the picture follows it.
 import { invoke } from '@tauri-apps/api/core'
+import { curve } from './sound.js'
 const RATE = 32000
 
 export class Player {
@@ -120,10 +121,10 @@ export class Player {
       const d = s.end - s.start, skip = Math.max(0, this.pos - from)
       if (skip < d) {
         for (const [id, buf] of Object.entries(this.audio.get(s.file) ?? {})) {
-          const clean = this.cleaned.get(s.file)?.set[id]
+          const clean = this.cleaned.get(s.file)?.set[id], line = s.audio?.[id] && curve(s.audio[id], s.start, s.end)
           for (const [b, to] of clean ? [[buf, this.blend(id).raw], [clean, this.blend(id).clean]] : [[buf, this.gain(id)]]) {
             const src = this.ctx.createBufferSource()
-            src.buffer = b; this.faded(src, to, this.t0 + from, d, s, skip)
+            src.buffer = b; this.faded(line ? this.shaped(src, line, this.t0 + from - s.start, s.start + skip) : src, to, this.t0 + from, d, s, skip)
             src.start(this.t0 + from + skip, s.start + skip, d - skip)
             this.sources.push(src)
           }
@@ -142,6 +143,17 @@ export class Player {
     this.setClean()
     this.playing = true
   }
+
+  /// Sends a source through a volume line. `zero` is when second 0 of its clip would play, `t` where in the clip it begins.
+  shaped(src, line, zero, t) {
+    const g = this.ctx.createGain(), p = g.gain, k = line.findIndex((x) => x[0] > t), [a, b] = [line[k - 1] ?? line[0], line[k] ?? line.at(-1)]
+    p.setValueAtTime(a && b ? a[1] + (b[0] > a[0] ? ((b[1] - a[1]) * (t - a[0])) / (b[0] - a[0]) : 0) : 0, zero + t)
+    if (k >= 0) for (const x of line.slice(k)) p.linearRampToValueAtTime(x[1], zero + x[0])
+    src.connect(g)
+    return g
+  }
+  /// Silences tracks right now, until the volumes are set again.
+  hush(ids) { for (const id of ids) this.gain(id).gain.value = 0 }
 
   /// Connects a source through its own fades. `at` is when it would have begun, `skip` how far in we already are.
   faded(src, to, at, len, item, skip) {

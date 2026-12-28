@@ -5,6 +5,7 @@
   import { listen } from '@tauri-apps/api/event'
   import { s, call, src, time, loadClips, note } from './store.svelte.js'
   import { Player, drawItem, drawFaded, zoomAt, windowOf, fadeAt, fit, shapePath, SHAPES, CURVES } from './player.js'
+  import { whole, levelAt, shown as blocks, curve, take } from './sound.js'
   import Icon from './Icon.svelte'
   import Slider from './Slider.svelte'
   let { clip } = $props()
@@ -71,6 +72,13 @@
   const outW = $derived(edit.crop ? Math.min(Math.floor((start.height * ratio[0]) / ratio[1]), start.width) & ~1 : start.width)
   const frame = $derived.by(() => { const w = (box.w * outW) / start.width; return { w, left: (box.w - w) * (edit.crop ? edit.cropX : 0) } })
   const part = $derived(sel?.kind === 'part' ? edit.segments.findIndex((x) => x.id === sel.id) : -1)
+  /// The sound track being worked on, and the selected piece of it.
+  const lane = $derived(['audio', 'hole', 'lane'].includes(sel?.kind) ? sel.track : null)
+  const snd = $derived.by(() => {
+    if (sel?.kind !== 'audio') return null
+    const g = edit.segments.find((x) => x.id === sel.seg), p = g && (g.audio?.[sel.track] ?? [whole(used.find((c) => c.file === g.file).seconds)])[sel.i]
+    return p ? { g, p, i: sel.i, name: tracks.find((t) => t.id === sel.track)?.name } : null
+  })
   const cut = $derived(sel?.kind === 'cut' ? layout.list.find((p) => p.cut && p.id === sel.id) : null)
   const text = $derived(sel?.kind === 'text' ? edit.texts.find((x) => x.id === sel.id) : null)
   const zoom = $derived(sel?.kind === 'zoom' ? edit.zooms.find((x) => x.id === sel.id) : null)
@@ -100,6 +108,8 @@
   ].filter((g) => g.list.length).map((g) => ({ ...g, ...stack(g.list) })))
   const here = $derived.by(() => { let i = starts.findLastIndex((a) => a <= pos + 1e-6); return i })
   const canSplit = $derived(here >= 0 && pos - starts[here] > 0.1 && starts[here] + edit.segments[here].end - edit.segments[here].start - pos > 0.1)
+  const canSplitSel = $derived(lane ? !!spot && spot.i >= 0 && spot.t - spot.list[spot.i].a > 0.05 && spot.list[spot.i].b - spot.t > 0.05 && canSplitAt(0.02) : sound ? pos - sound.start > 0.1 && sound.end - pos > 0.1 : canSplit)
+  function canSplitAt(m) { return here >= 0 && pos - starts[here] > m && starts[here] + edit.segments[here].end - edit.segments[here].start - pos > m }
   const MIN = 0.1
   const before = {} // volume to return to after unmuting
 
@@ -239,18 +249,150 @@
     }
   }
   function split() {
-    if (!canSplit) return
+    if (!canSplitSel) return
+    if (lane) return splitSound()
+    if (sound) {
+      mark()
+      const a = sound, right = { ...$state.snapshot(a), id: uid(), start: pos, offset: a.offset + pos - a.start, fade_in: 0 }
+      a.end = pos; a.fade_out = 0; edit.sounds.push(right); sel = { kind: 'sound', id: right.id }; again()
+      return
+    }
     mark()
     sel = { kind: 'part', id: cutHere() }
     after()
   }
   /// Divides the part under the playhead in two.
   function cutHere() {
-    const seg = edit.segments[here], at = seg.start + pos - starts[here], right = { id: uid(), file: seg.file, start: at, end: seg.end, fade_in: 0, fade_out: seg.fade_out }
+    const seg = edit.segments[here], at = seg.start + pos - starts[here], right = { ...$state.snapshot(seg), id: uid(), start: at, fade_in: 0 }
     seg.end = at; seg.fade_out = 0; edit.segments.splice(here + 1, 0, right)
     return right.id
   }
+
+  // ---- one sound track of a part ----
+  // Heights on a lane: silence at the bottom, 100% above the middle, 200% at the top.
+  const LANE = 46, yOf = (v) => 41 - (v <= 1 ? v * 0.7 : 0.7 + (v - 1) * 0.3) * 36
+  const vOf = (y) => { const k = Math.max(0, Math.min(1, (41 - y) / 36)), v = k <= 0.7 ? k / 0.7 : 1 + (k - 0.7) / 0.3; return Math.abs(v - 1) < 0.05 ? 1 : v < 0.03 ? 0 : v }
+  const clipLen = (g) => used.find((c) => c.file === g.file).seconds
+  /// The pieces of a track, ready to be changed.
+  function own(g, id) { g.audio ??= {}; g.audio[id] ??= [whole(clipLen(g))]; return g.audio[id] }
+  /// Where the playhead is on the selected track: its part, piece and time in the clip.
+  const spot = $derived.by(() => {
+    const g = lane && edit.segments[here]
+    if (!g) return null
+    const t = g.start + pos - starts[here], list = g.audio?.[lane] ?? [whole(clipLen(g))]
+    return { g, t, i: list.findIndex((p) => t > p.a && t < p.b), list }
+  })
+  function splitSound() {
+    mark()
+    const { g, t, i } = spot, list = own(g, lane), p = list[i], right = { ...$state.snapshot(p), a: t, fade_in: 0 }
+    p.b = t; p.fade_out = 0; list.splice(i + 1, 0, right)
+    sel = { kind: 'audio', seg: g.id, track: lane, i: i + 1 }; again()
+  }
+  function addPoint(o, t, v) {
+    const k = o.points.findIndex((x) => x[0] > t), i = k < 0 ? o.points.length : k
+    o.points.splice(i, 0, [t, v])
+    return i
+  }
+  /// A volume point at the playhead, on the line as it is.
+  function pointHere() {
+    if (!spot || spot.i < 0) return
+    mark()
+    const { g, t, i } = spot, o = own(g, lane)[i]
+    sel = { kind: 'audio', seg: g.id, track: lane, i, point: addPoint(o, t, levelAt(o, t)) }; again()
+  }
+  function setLevel(v) {
+    mark(`level ${snd.g.id} ${lane} ${snd.i} ${sel.point}`)
+    const o = own(snd.g, lane)[snd.i]
+    if (o.points[sel.point]) o.points[sel.point][1] = v; else o.gain = v
+  }
+  function setFade(k, v) { mark(`${k} ${snd.g.id} ${lane} ${snd.i}`); own(snd.g, lane)[snd.i][k] = v }
+  function flat() { mark(); const o = own(snd.g, lane)[snd.i]; o.gain = 1; o.points = []; sel = { ...sel, point: undefined }; again() }
+  function cutSound() {
+    mark()
+    const o = own(snd.g, lane)
+    if (o[snd.i].points[sel.point]) { const [[, v]] = o[snd.i].points.splice(sel.point, 1); if (!o[snd.i].points.length) o[snd.i].gain = v; sel = { ...sel, point: undefined } }
+    else { o.splice(snd.i, 1); sel = null }
+    again()
+  }
+  function fillSound() {
+    mark()
+    const g = edit.segments.find((x) => x.id === sel.seg), o = own(g, lane), next = o.findIndex((p) => p.a >= sel.b - 1e-3), prev = next < 0 ? o.length - 1 : next - 1
+    if (prev >= 0) o[prev].b = next < 0 ? clipLen(g) : o[next].a
+    else if (next >= 0) o[next].a = 0
+    else o.push(whole(clipLen(g)))
+    sel = { kind: 'audio', seg: g.id, track: lane, i: Math.max(0, prev) }; again()
+  }
+  /// What the pointer is on: a volume point, the volume line, or neither.
+  function grip(e, p, id, q) {
+    const g = edit.segments[p.i], o = g.audio?.[id]?.[q.i] ?? whole(clipLen(g)), left = strip.getBoundingClientRect().left
+    const x = e.clientX - left, y = e.clientY - e.currentTarget.getBoundingClientRect().top, t = p.a + x / scale - p.x
+    return { g, o, t, y, point: o.points.findIndex((k) => Math.hypot((p.x + k[0] - p.a) * scale - x, yOf(k[1]) - y) < 9), line: Math.abs(yOf(levelAt(o, t)) - y) < 6 }
+  }
+  function hover(e, p, id, q) { if (e.buttons) return; const h = grip(e, p, id, q); e.currentTarget.style.cursor = h.point >= 0 ? 'grab' : e.ctrlKey ? 'copy' : h.line ? 'ns-resize' : '' }
+  function pressSound(e, p, id, q) {
+    if (e.button) return
+    const h = grip(e, p, id, q)
+    sel = { kind: 'audio', seg: h.g.id, track: id, i: q.i }
+    if (h.point < 0 && !h.line && !e.ctrlKey) return // just moves the playhead
+    mark()
+    const o = own(h.g, id)[q.i], k = h.point >= 0 ? h.point : e.ctrlKey ? addPoint(o, h.t, h.line ? levelAt(o, h.t) : vOf(h.y)) : -1, sc = scale
+    if (k >= 0) {
+      sel = { ...sel, point: k }
+      const [t0, v0] = $state.snapshot(o.points[k]), low = o.points[k - 1]?.[0] ?? o.a - 0.01, high = o.points[k + 1]?.[0] ?? o.b + 0.01
+      let moved = h.point < 0
+      drag(e, (dx, dy) => { moved ||= !!(dx || dy); o.points[k] = [Math.max(low + 0.01, Math.min(high - 0.01, t0 + dx / sc)), dy ? vOf(yOf(v0) + dy) : v0] }, () => dropped(moved))
+    } else {
+      const v0 = levelAt(o, h.t), all = $state.snapshot(o.points)
+      let moved = false
+      drag(e, (dx, dy) => { moved ||= !!dy; const v = vOf(yOf(v0) + dy); if (all.length) o.points = all.map(([t, w]) => [t, Math.max(0, Math.min(2, w + v - v0))]); else o.gain = v }, () => dropped(moved))
+    }
+  }
+  /// Ends a drag on a sound. If nothing moved, it was only a click and not an edit.
+  function dropped(moved) { if (moved) again(); else edit = JSON.parse(past.pop()) }
+  function trimSound(e, p, id, q, side) {
+    if (e.button) return
+    mark()
+    const g = edit.segments[p.i], list = own(g, id), o = list[q.i], a0 = o.a, b0 = o.b, k = scale
+    sel = { kind: 'audio', seg: g.id, track: id, i: q.i }
+    // Pulled all the way out again, a piece reaches as far as it did before.
+    const low = Math.max(g.start, list[q.i - 1]?.b ?? 0), high = Math.min(g.end, list[q.i + 1]?.a ?? clipLen(g))
+    let moved = false
+    drag(e, (dx) => {
+      moved ||= !!dx
+      if (side === 'a') { const a = q.a + dx / k; o.a = a <= low ? Math.min(a0, low) : Math.min(q.b - 0.05, a) }
+      else { const b = q.b + dx / k; o.b = b >= high ? Math.max(b0, high) : Math.max(q.a + 0.05, b) }
+    }, () => dropped(moved))
+  }
+
+  // Hold M while playing to silence just that stretch.
+  let punch = $state(null)
+  function punchIn() {
+    const ids = lane ? [lane] : tracks.map((t) => t.id)
+    punch = { from: pos, ids }; player.hush(ids)
+  }
+  function punchOut() {
+    if (!punch) return
+    const { from, ids } = punch, to = pos
+    punch = null; player.setVolumes(edit.volumes)
+    if (to - from < 0.03) return
+    mark()
+    edit.segments.forEach((g, i) => {
+      const a = g.start + Math.max(0, from - starts[i]), b = Math.min(g.end, g.start + to - starts[i])
+      if (b <= a) return
+      for (const id of ids) if (used.find((c) => c.file === g.file).tracks.some((t) => t.id === id)) g.audio = { ...g.audio, [id]: take($state.snapshot(own(g, id)), a, b) }
+    })
+    if (sel?.kind === 'audio') sel = { kind: 'lane', track: lane }
+  }
+  $effect(() => { if (!playing) untrack(punchOut) })
+  function mute() {
+    if (playing) punchIn()
+    else if (snd) { sel = { ...sel, point: undefined }; cutSound() }
+    else if (sel?.kind === 'hole') fillSound()
+    else note('Hold M while it plays to mute that part')
+  }
+
   function remove() {
+    if (snd) return cutSound()
     const item = text || zoom || sound
     if (item) {
       const k = text ? 'texts' : zoom ? 'zooms' : 'sounds'
@@ -454,17 +596,33 @@
     for (const t of tracks) {
       const cv = waves[t.id]
       if (!cv) continue
-      const h = 42, c = sheet(cv, h), v = edit.volumes[t.id] ?? 1, color = css.getPropertyValue('--' + t.kind)
+      const h = LANE, c = sheet(cv, h), v = edit.volumes[t.id] ?? 1, color = css.getPropertyValue('--' + t.kind)
       for (const p of seen) {
         const g = edit.segments[p.i]
-        c.globalAlpha = p.cut ? 0.35 : v ? 1 : 0.3; c.fillStyle = p.cut ? '#8d9099' : color
+        const line = !p.cut && g.audio?.[t.id] ? curve(g.audio[t.id], p.a, p.a + p.d) : null
+        let seg = 0
         for (let x = p.l + 2 * Math.max(0, Math.floor(-p.l / 2)); x < Math.min(viewW, p.r); x += 2) {
           const q = (x - p.l) / scale, k0 = ((p.a + q) * 50) | 0
           let m = player.peak(p.file, t.id, k0, Math.max(k0 + 1, ((p.a + q + 2 / scale) * 50) | 0))
-          if (!p.cut) m *= fadeAt(q, p.d, g) ** 2 || 0
+          let lv = 1
+          if (line) { while (seg < line.length - 2 && line[seg + 1][0] < p.a + q) seg++; const [a, b] = [line[seg], line[seg + 1] ?? line[seg]]; lv = b[0] > a[0] ? a[1] + ((b[1] - a[1]) * Math.min(1, Math.max(0, p.a + q - a[0]) / (b[0] - a[0]))) : a[1] }
+          const off = p.cut || lv < 0.004
+          c.globalAlpha = off ? 0.35 : v ? 1 : 0.3; c.fillStyle = off ? '#8d9099' : color
+          if (!off) m *= (fadeAt(q, p.d, g) * lv) ** 2 || 0
           if (m < 0.0002) continue
           const a = Math.max(1, Math.min(1, Math.sqrt(m * (v || 1))) * (h / 2 - 4))
           c.fillRect(x, h / 2 - a, 1.5, a * 2)
+        }
+        if (p.cut) continue
+        // The volume line and its points.
+        for (const q of blocks(g.audio?.[t.id], p.a, p.a + p.d)) {
+          if (q.hole) continue
+          const o = g.audio?.[t.id]?.[q.i] ?? whole(clipLen(g)), X = (s) => p.l + (s - p.a) * scale, on = lane === t.id && sel.kind === 'audio' && sel.seg === g.id && sel.i === q.i
+          const pts = o.points.filter((k) => k[0] >= q.a && k[0] <= q.b)
+          c.globalAlpha = on ? 1 : 0.55; c.strokeStyle = '#f1eee8'; c.lineWidth = 1.5
+          c.beginPath(); c.moveTo(X(q.a) + 2, yOf(levelAt(o, q.a))); for (const k of pts) c.lineTo(X(k[0]), yOf(k[1])); c.lineTo(X(q.b) - 2, yOf(levelAt(o, q.b))); c.stroke()
+          c.globalAlpha = 1
+          o.points.forEach((k, i) => { if (k[0] < q.a || k[0] > q.b) return; c.beginPath(); c.arc(X(k[0]), yOf(k[1]), 4, 0, 7); c.fillStyle = on && sel.point === i ? '#ff6b4d' : '#f1eee8'; c.fill(); c.strokeStyle = '#17181c'; c.stroke() })
         }
       }
     }
@@ -481,7 +639,7 @@
       }
     }
   }
-  $effect(() => { void [edit.clean_mic, edit.clean_percent, cleaning, tracks, scale, layout, loading, viewL, viewW, strips.size, JSON.stringify(edit.volumes), edit.segments.map((x) => x.fade_in + x.fade_out), Object.values(waves).length]; draw() })
+  $effect(() => { void [edit.clean_mic, edit.clean_percent, cleaning, tracks, scale, layout, loading, viewL, viewW, strips.size, JSON.stringify(edit.volumes), JSON.stringify(edit.segments), sel, Object.values(waves).length]; draw() })
   // Pictures along the timeline.
   const strips = new SvelteMap()
   $effect(() => { for (const c of used) untrack(async () => {
@@ -545,6 +703,8 @@
     else if (e.ctrlKey && k === 'v') paste()
     else if (e.ctrlKey || e.altKey) return
     else if (k === 's') split()
+    else if (k === 'm') { if (!e.repeat && !punch) mute() }
+    else if (k === 'k') pointHere()
     else if (k === 'delete' || k === 'backspace') remove()
     else if ((k === 'arrowleft' || k === 'arrowright') && e.target.type !== 'range') { player.pause(); player.seek(pos + ((k === 'arrowleft' ? -1 : 1) * (e.shiftKey ? 1 : 1 / start.fps))) }
     else return
@@ -564,7 +724,7 @@
   const COLORS = [['#ffffff', 'White'], ['#ff2d2d', 'Red'], ['#ffd84d', 'Yellow'], ['#5fd3a4', 'Green'], ['#7cc4ff', 'Blue'], ['#111111', 'Black']]
 </script>
 
-<svelte:window onkeydowncapture={keys} />
+<svelte:window onkeydowncapture={keys} onkeyup={(e) => e.key.toLowerCase() === 'm' && punchOut()} onblur={punchOut} />
 <div class="editor">
   <header>
     <button class="plain square" onclick={leave} aria-label="Back" title="Back to your clips"><Icon name="back" size={20} /></button>
@@ -573,12 +733,14 @@
       {#each CROPS as [v, icon, l]}<button aria-pressed={edit.crop === v} onclick={() => { if (edit.crop !== v) { mark(); edit.crop = v } }}><Icon name={icon} />{l}</button>{/each}
     </div>
     <span class="grow"></span>
+    <button class="plain square" onclick={() => call('reveal', { file: start.file })} aria-label="Show in folder" title="Show the full clip in its folder"><Icon name="folder" /></button>
     {#if changed}<button class="plain" onclick={reset} title="Go back to the full clip. Undo brings your edit back.">Start over</button>{/if}
     <button onclick={save} disabled={!!job || loading}><Icon name="save" />Save as new clip</button><button class="main" onclick={share} disabled={!!job || loading} title="Send a small copy. Your clips stay as they are."><Icon name="share" />Share</button>
   </header>
 
   <div class="work">
     <div class="stage" bind:this={stage} bind:clientWidth={stageW} bind:clientHeight={stageH}>
+      {#if punch}<div class="punch" role="status">Muting {punch.ids.length === 1 ? tracks.find((t) => t.id === punch.ids[0])?.name : 'all sound'}</div>{/if}
       <div class="picture" style="width:{box.w}px;height:{box.h}px">
         <div class="zoomer" style="transform:scale({view.s}) translate({-view.left * 100}%,{-view.top * 100}%)">{#each used as c (c.file)}<video use:video={c.file} src={src(c.file)} muted preload="auto" playsinline></video>{/each}</div>
         {#if dark > 0}<div class="dark" style="opacity:{dark}"></div>{/if}
@@ -628,6 +790,18 @@
             {#if edit.segments.length > 1}<div class="pair"><button onclick={() => shift(-1)} disabled={part < 1}><Icon name="left" size={16} />Earlier</button><button onclick={() => shift(1)} disabled={part === edit.segments.length - 1}>Later<Icon name="right" size={16} /></button></div>{/if}
           {/if}
         </div>
+      {:else if snd}
+        {@const pt = snd.p.points[sel.point]}
+        <div class="props"><div class="ph"><h3>{snd.name}, {(Math.min(snd.p.b, snd.g.end) - Math.max(snd.p.a, snd.g.start)).toFixed(1)} s</h3><button class="plain square" aria-label="Done" title="Done" onclick={() => (sel = null)}><Icon name="check" /></button></div>
+          {#if pt || !snd.p.points.length}<Slider label={pt ? 'Volume at this point' : 'Volume'} max={2} step={0.05} value={pt ? pt[1] : snd.p.gain} show={pct} change={setLevel} done={again} />{/if}
+          <Slider label="Fade in" max={3} step={0.05} value={snd.p.fade_in} show={secs} change={(v) => setFade('fade_in', v)} done={again} />
+          <Slider label="Fade out" max={3} step={0.05} value={snd.p.fade_out} show={secs} change={(v) => setFade('fade_out', v)} done={again} />
+          <div class="pair"><button onclick={pointHere} disabled={!spot || spot.i < 0} title="At the playhead (K)"><Icon name="plus" size={16} />Point</button>
+            {#if snd.p.points.length}<button onclick={flat}>Reset line</button>{:else}<button onclick={cutSound} title="M or Delete"><Icon name="muted" size={16} />Mute</button>{/if}</div>
+          <p class="soft">Drag the line to change the volume. Ctrl + click adds a point. Hold M while it plays to mute that stretch.</p></div>
+      {:else if sel?.kind === 'hole'}
+        <div class="props"><div class="ph"><h3>Muted, {(sel.b - sel.a).toFixed(1)} s</h3><button class="plain square" aria-label="Done" title="Done" onclick={() => (sel = null)}><Icon name="check" /></button></div>
+          <p class="soft">Only this sound is cut out here. The picture and the other sounds go on.</p><button onclick={fillSound}><Icon name="undo" />Bring it back</button></div>
       {:else if cut}
         <div class="props"><div class="ph"><h3>Cut out, {cut.d.toFixed(1)} s</h3><button class="plain square" aria-label="Done" title="Done" onclick={() => (sel = null)}><Icon name="check" /></button></div>
           <p class="soft">This footage is not in your edit.</p><button onclick={bringBack}><Icon name="undo" />Bring it back</button></div>
@@ -645,8 +819,8 @@
   <div class="tools">
     <button class="play" onclick={() => (playing ? player.pause() : player.play())} disabled={loading} aria-label={playing ? 'Pause' : 'Play'} title="Space"><Icon name={playing ? 'pause' : 'play'} size={20} /></button>
     <span class="clock">{clock(pos)} <span class="soft">/ {clock(total)}</span></span>
-    <button onclick={split} disabled={!canSplit} title="S"><Icon name="split" />Split</button>
-    <button onclick={remove} disabled={!(text || zoom || sound) && (part < 0 || edit.segments.length < 2)} title="Delete"><Icon name="trash" />Delete</button>
+    <button onclick={split} disabled={!canSplitSel} title="{lane || sound ? 'Splits only this sound' : 'Splits picture and sound'} (S)"><Icon name="split" />{lane || sound ? 'Split sound' : 'Split'}</button>
+    <button onclick={remove} disabled={!(text || zoom || sound || snd) && (part < 0 || edit.segments.length < 2)} title="Delete"><Icon name="trash" />Delete</button>
     <span class="grow"></span>
     <label class="cuts"><input type="checkbox" class="switch" bind:checked={showCuts} />Show cuts</label>
     <div class="zoomer2" role="group" aria-label="Timeline zoom" title="Ctrl or Shift + scroll wheel">
@@ -700,7 +874,16 @@
       </div>{/each}
       {#each tracks as t (t.id)}<div class="r3 parts" style="--c:var(--{t.kind})">
         {#each layout.list as p (p.id)}
-          {#if used.find((c) => c.file === p.file)?.tracks.some((x) => x.id === t.id)}<div class={['block', { cut: p.cut, on: p.cut ? cut?.id === p.id : part === p.i }]} style="left:{p.x * scale}px;width:{p.d * scale}px" onpointerdown={() => (sel = { kind: p.cut ? 'cut' : 'part', id: p.id })}></div>{/if}
+          {#if !used.find((c) => c.file === p.file)?.tracks.some((x) => x.id === t.id)}<!-- this clip has no such sound -->
+          {:else if p.cut}<div class={['block cut', { on: cut?.id === p.id }]} style="left:{p.x * scale}px;width:{p.d * scale}px" onpointerdown={() => (sel = { kind: 'cut', id: p.id })}></div>
+          {:else}
+            {#each blocks(edit.segments[p.i].audio?.[t.id], p.a, p.a + p.d) as q (q.hole ? 'h' + q.a : q.i)}
+              {@const mine = lane === t.id && sel.seg === p.id}
+              {#if q.hole}<div class={['block cut silent', { on: mine && sel.kind === 'hole' && Math.abs(sel.a - q.a) < 1e-3 }]} title="Muted. Click to bring it back." style="left:{(p.x + q.a - p.a) * scale}px;width:{(q.b - q.a) * scale}px" onpointerdown={() => (sel = { kind: 'hole', seg: p.id, track: t.id, a: q.a, b: q.b })}></div>
+              {:else}<div class={['block snd', { on: part === p.i || (mine && sel.kind === 'audio' && sel.i === q.i) }]} style="left:{(p.x + q.a - p.a) * scale}px;width:{(q.b - q.a) * scale}px" onpointerdown={(e) => pressSound(e, p, t.id, q)} onpointermove={(e) => hover(e, p, t.id, q)}>
+                <b onpointerdown={(e) => trimSound(e, p, t.id, q, 'a')}></b><b class="r" onpointerdown={(e) => trimSound(e, p, t.id, q, 'b')}></b></div>{/if}
+            {/each}
+          {/if}
         {/each}
         <canvas class="lane" style="width:{viewW}px" bind:this={waves[t.id]}></canvas>
       </div>{/each}
@@ -736,7 +919,7 @@
   .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } .pair button { background: var(--bg); }
   textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; resize: none; width: 100%; }
   .dark { position: absolute; inset: 0; background: #000; }
-  .stage { min-height: 0; display: grid; place-items: center; overflow: hidden; }
+  .stage { position: relative; min-height: 0; display: grid; place-items: center; overflow: hidden; }
   .picture { position: relative; background: #000; overflow: hidden; border-radius: 6px; }
   video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; visibility: hidden; }
   .zoomer { position: absolute; inset: 0; transform-origin: 0 0; }
@@ -751,7 +934,7 @@
   .clock { font-variant-numeric: tabular-nums; min-width: 122px; }
   .swatches { display: flex; gap: 10px; padding: 2px; } .swatches button { width: 24px; height: 24px; padding: 0; border-radius: 50%; } .swatches [aria-pressed='true'] { outline: 2px solid var(--text); outline-offset: 2px; }
   .timeline { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 14px; padding: 0 20px 14px; max-height: 44vh; overflow-y: auto; flex: none; }
-  .r0 { height: 24px; } .r1 { height: 58px; margin-bottom: 6px; } .r2 { margin-bottom: 6px; } .r3 { height: 42px; margin-bottom: 4px; }
+  .r0 { height: 24px; } .r1 { height: 58px; margin-bottom: 6px; } .r2 { margin-bottom: 6px; } .r3 { height: 46px; margin-bottom: 4px; }
   .names .r1, .names .r2, .who { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; } .names .r2 { align-items: flex-start; padding-top: 4px; }
   .names .r2 :global(svg) { margin-top: 2px; } .who { min-width: 0; }
   .names .r3 { display: grid; grid-template-columns: minmax(0, 1fr) 76px 34px; align-items: center; gap: 10px; }
@@ -764,6 +947,8 @@
   .block { position: absolute; top: 0; bottom: 0; border-radius: 6px; overflow: hidden; border: 1px solid; }
   .r3 .block { border-color: color-mix(in srgb, var(--c) 65%, transparent); background: color-mix(in srgb, var(--c) 13%, transparent); }
   .r3 .block.on { border-color: var(--hot); box-shadow: inset 0 0 0 1px var(--hot); }
+  .snd b { position: absolute; left: 0; top: 0; bottom: 0; width: 7px; background: var(--c); cursor: ew-resize; opacity: 0; } .snd b.r { left: auto; right: 0; } .snd:hover b, .snd.on b { opacity: 0.75; } .snd.on b { background: var(--hot); }
+  .punch { position: absolute; z-index: 3; left: 50%; bottom: 8px; transform: translateX(-50%); background: var(--hot); color: var(--hot-ink); font-weight: 600; border-radius: 8px; padding: 4px 14px; }
   .strip .cut { border: 1px dashed #5a5e68; background: repeating-linear-gradient(-45deg, #0b0c0e8c 0 6px, #30333a8c 6px 12px); display: flex; align-items: center; justify-content: center; }
   .cut.on { border: 1px solid var(--hot); } .r1 .cut:hover { border-color: var(--text); }
   .cut span { font-size: 12px; font-weight: 600; color: var(--text); background: #17181cd9; border-radius: 5px; padding: 1px 7px; white-space: nowrap; pointer-events: none; }

@@ -10,6 +10,7 @@ use recorder::config::Config;
 use recorder::save::{meta_dir, Clip};
 use recorder::Command;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use supervisor::Supervisor;
@@ -141,6 +142,9 @@ struct Listed {
     clip: Clip,
     /// There is an unfinished edit of this clip.
     edited: bool,
+    /// It was edited, came out of an edit, or is part of one.
+    used: bool,
+    bytes: u64,
 }
 
 /// "Start with Windows" may still point at a copy from before Hindsight was installed.
@@ -154,8 +158,25 @@ fn fix_autostart(app: &AppHandle) {
 
 #[tauri::command(async)]
 fn clips(st: State<App>) -> Vec<Listed> {
-    let edited = |c: &Clip| c.file.parent().zip(c.file.with_extension("edit").file_name()).is_some_and(|(d, n)| meta_dir(d).join(n).exists());
-    all_clips(&st).into_iter().map(|clip| Listed { edited: edited(&clip), clip }).collect()
+    let all = all_clips(&st);
+    let drafts: Vec<Option<HashSet<String>>> = all.iter().map(draft).collect();
+    // A clip is used if it was edited, came out of an edit, or is part of another clip.
+    let parts: HashSet<&String> = drafts.iter().flatten().flatten().chain(all.iter().flat_map(|c| &c.made_from)).collect();
+    let used: Vec<bool> = all
+        .iter()
+        .zip(&drafts)
+        // Clips saved before version 1.0.1 don't say where they came from, only their name does.
+        .map(|(c, d)| d.is_some() || !c.made_from.is_empty() || c.title.ends_with(" edited") || c.file.file_name().is_some_and(|n| parts.contains(&n.to_string_lossy().into_owned())))
+        .collect();
+    let edited: Vec<bool> = drafts.iter().map(|d| d.is_some()).collect();
+    all.into_iter().zip(edited).zip(used).map(|((clip, edited), used)| Listed { bytes: fs::metadata(&clip.file).map_or(0, |m| m.len()), clip, edited, used }).collect()
+}
+
+/// The clips an unfinished edit is made of, or nothing if there is no such edit.
+fn draft(c: &Clip) -> Option<HashSet<String>> {
+    let b = fs::read(meta_dir(c.file.parent()?).join(c.file.with_extension("edit").file_name()?)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+    Some(v["edit"]["segments"].as_array().into_iter().flatten().filter_map(|s| Some(Path::new(s["file"].as_str()?).file_name()?.to_string_lossy().into_owned())).collect())
 }
 
 fn all_clips(st: &App) -> Vec<Clip> {
@@ -190,19 +211,37 @@ fn app_share_release(st: &App, file: &Path) {
     }
 }
 
+/// Moves clips to the Recycle Bin. Returns how many went.
 #[tauri::command(async)]
-fn delete_clip(st: State<App>, file: PathBuf) -> Res<()> {
-    let p = own_clip(&st, &file)?;
-    app_share_release(&st, &p);
-    trash::delete(&p).map_err(|e| format!("Couldn't move the clip to the Recycle Bin: {e}"))?;
+fn delete_clips(st: State<App>, files: Vec<PathBuf>) -> Res<usize> {
+    let mut failed = None;
+    let mut gone = 0;
+    for f in &files {
+        match delete(&st, f) {
+            Ok(()) => gone += 1,
+            Err(e) => failed = Some(e),
+        }
+    }
+    match failed {
+        Some(e) => Err(format!("{} of {} clips couldn't be deleted. {e}", files.len() - gone, files.len())),
+        None => Ok(gone),
+    }
+}
+
+fn delete(st: &App, file: &Path) -> Res<()> {
+    let p = own_clip(st, file)?;
+    app_share_release(st, &p);
+    trash::delete(&p).map_err(|e| format!("Couldn't move it to the Recycle Bin: {e}"))?;
     let meta = meta_dir(&st.config.lock().clips_dir);
     for d in fs::read_dir(meta.join("shared")).into_iter().flatten().flatten() {
         let _ = fs::remove_file(d.path().join(p.file_name().unwrap_or_default()));
     }
+    // Its details stay for now, counted from today, in case it is restored.
     for ext in ["json", "jpg", "edit"] {
-        let mut n = p.file_stem().unwrap_or_default().to_os_string();
-        n.push(format!(".{ext}"));
-        let _ = fs::remove_file(meta.join(n));
+        let details = meta.join(p.with_extension(ext).file_name().unwrap_or_default());
+        if let Ok(f) = fs::File::options().write(true).open(details) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
     }
     Ok(())
 }
@@ -271,7 +310,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![info, set_config, begin, save_clip, set_paused, set_autostart, clips, delete_clip, reveal, pick_folder, pick_game, share::share, share::share_info, share::set_share_limit, share::share_edit, share::share_again, share::share_drag, share::share_copy, edit::track_audio, edit::clean_audio, edit::load_edit, edit::store_edit, edit::filmstrip, edit::pick_sound, edit::sound_audio, edit::export_edit, edit::cancel_export, update::update_status, update::check_update, update::install_update])
+        .invoke_handler(tauri::generate_handler![info, set_config, begin, save_clip, set_paused, set_autostart, clips, delete_clips, reveal, pick_folder, pick_game, share::share, share::share_info, share::set_share_limit, share::share_edit, share::share_again, share::share_drag, share::share_copy, edit::track_audio, edit::clean_audio, edit::load_edit, edit::store_edit, edit::filmstrip, edit::pick_sound, edit::sound_audio, edit::export_edit, edit::cancel_export, update::update_status, update::check_update, update::install_update])
         .setup(move |app| {
             let h = app.handle().clone();
             let config = load(&config_path(&h));

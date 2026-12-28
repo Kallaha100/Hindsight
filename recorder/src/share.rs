@@ -140,6 +140,14 @@ pub fn dir(clips: &Path) -> PathBuf {
 
 /// Shared copies are temporary. Anything older than a day goes, and so do work folders left by a crash.
 pub fn clean(clips: &Path) {
+    // Details of deleted clips are kept a while, so one restored from the Recycle Bin is back in the list.
+    for e in fs::read_dir(meta_dir(clips)).into_iter().flatten().flatten() {
+        let p = e.path();
+        let mine = p.extension().is_some_and(|x| x == "json" || x == "jpg" || x == "edit");
+        if mine && p.file_name().is_some_and(|n| !clips.join(n).with_extension("mp4").exists()) && e.metadata().and_then(|m| m.modified()).is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() > Duration::from_secs(60 * 86_400)) {
+            let _ = fs::remove_file(p);
+        }
+    }
     // Edits that were being shared when the program stopped.
     for e in fs::read_dir(dir(clips).join("edits")).into_iter().flatten().flatten() {
         if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() > Duration::from_secs(86_400)) {

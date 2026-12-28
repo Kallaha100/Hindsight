@@ -293,7 +293,7 @@ fn run(rep: &mut Report, dir: &Path) -> Result<()> {
         Ok(format!("{size} bytes with a limit of {limit}, using {}", share::working().unwrap_or("a plain copy")))
     });
     rep.check("Share", r);
-    let seg = |a: f64, b: f64| Segment { file: clip.file.clone(), start: a, end: b, fade_in: 0.0, fade_out: 0.0 };
+    let seg = |a: f64, b: f64| Segment { file: clip.file.clone(), start: a, end: b, fade_in: 0.0, fade_out: 0.0, audio: Default::default() };
     let e = Edit { title: "t".into(), segments: vec![seg(0.0, 1.0), seg(2.0, 4.0)], crop_x: Some(0.5), ..Default::default() };
     let r = recorder::edit::export(dir, &e, std::slice::from_ref(&clip), &false.into(), &|_| {}).and_then(|c| {
         let n = selftest::counters(&c.file)?.len();

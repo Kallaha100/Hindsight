@@ -226,7 +226,7 @@ pub fn store_edit(st: State<App>, file: PathBuf, edit: Option<serde_json::Value>
 pub fn filmstrip(st: State<App>, file: PathBuf, seconds: f64, count: u32) -> Res<Response> {
     const NO_WINDOW: u32 = 0x0800_0000;
     let count = count.clamp(1, 60);
-    let filter = format!("fps={count}/{:.3}:round=up,scale=-2:56,format=yuvj420p,tile={count}x1", seconds.max(0.1));
+    let filter = format!("fps={count}/{:.3}:round=up,scale=-2:56,format=yuvj420p,tpad=stop={count}:stop_mode=clone,tile={count}x1", seconds.max(0.1));
     let out = std::process::Command::new(tool("ffmpeg"))
         .args(["-v", "error", "-nostdin", "-skip_frame", "nokey", "-i"])
         .arg(own_clip(&st, &file)?)
