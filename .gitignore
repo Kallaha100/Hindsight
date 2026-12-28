@@ -1,0 +1,10 @@
+target/
+node_modules/
+dist/
+tools/*.exe
+Hindsight/
+Hindsight GPU Test/
+*.zip
+app/src-tauri/gen/
+*.key
+*.key.*

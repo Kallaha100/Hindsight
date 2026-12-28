@@ -1,0 +1,40 @@
+[workspace]
+members = ["recorder", "app/src-tauri", "gputest"]
+resolver = "2"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# tract checks its models in debug builds in a way the noise remover's model does not pass.
+[profile.dev.package.tract-core]
+debug-assertions = false
+opt-level = 3
+[profile.dev.package.tract-onnx]
+debug-assertions = false
+opt-level = 3
+[profile.dev.package.tract-pulse]
+debug-assertions = false
+opt-level = 3
+[profile.dev.package.tract-hir]
+debug-assertions = false
+opt-level = 3
+[profile.dev.package.tract-nnef]
+debug-assertions = false
+opt-level = 3
+[profile.dev.package.tract-data]
+debug-assertions = false
+opt-level = 3
+[profile.dev.package.tract-linalg]
+debug-assertions = false
+opt-level = 3
+[profile.dev.package.tract-onnx-opl]
+debug-assertions = false
+opt-level = 3
+[profile.dev.package.tract-pulse-opl]
+debug-assertions = false
+opt-level = 3
