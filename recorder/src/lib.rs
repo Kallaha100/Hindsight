@@ -3,6 +3,7 @@ pub mod audio;
 pub mod compile;
 pub mod config;
 pub mod denoise;
+mod duplicate;
 pub mod edit;
 pub mod encoder;
 pub mod games;

@@ -1,6 +1,7 @@
 //! Screen or window -> GPU colour conversion -> hardware encoder -> ring buffer.
 //! Frames stay in video memory until they are compressed.
 use crate::config::{Config, Mode};
+use crate::duplicate::{self, Duplicate, Next};
 use crate::encoder::Encoder;
 use crate::games;
 use crate::ring::{Packet, SEC};
@@ -24,7 +25,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::{IsWindow, MONITORINFOF_PRIMARY};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, MONITORINFOF_PRIMARY};
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MonitorInfo {
@@ -311,6 +312,21 @@ impl Drop for Timer {
     }
 }
 
+/// Is the game in front, and does it fill its screen? Other programs' windows and the desktop must stay out of its clips.
+unsafe fn in_front(game: HWND) -> bool {
+    let owner = |w| {
+        let mut p = 0;
+        GetWindowThreadProcessId(w, Some(&mut p));
+        p
+    };
+    owner(GetForegroundWindow()) == owner(game) && !IsIconic(game).as_bool()
+}
+unsafe fn fills(game: HWND, mon: HMONITOR) -> bool {
+    let (mut i, mut r) = (MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() }, RECT::default());
+    let m = if GetMonitorInfoW(mon, &mut i).as_bool() && GetWindowRect(game, &mut r).is_ok() { i.rcMonitor } else { return false };
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+}
+
 struct CaptureGuard(Direct3D11CaptureFramePool, GraphicsCaptureSession);
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
@@ -335,6 +351,15 @@ fn session(sh: &Arc<Shared>, cfg: &Config, target: Target, label: &str, follow: 
         let _ = dxgi.SetGPUThreadPriority(7);
         let rt: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
 
+        // Windows 10 can't hide its yellow outline, so whole screens are recorded in a way that has none.
+        let fills_now = !matches!(target, Target::Window(h) if !fills(h, mon));
+        let mut dup = match target {
+            _ if !fills_now => None,
+            _ if duplicate::needed() => Duplicate::new(&device, &ctx, mon)?,
+            _ => None,
+        };
+        let cannot = dup.is_none() && fills_now;
+
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = match target {
             Target::Monitor(m) => interop.CreateForMonitor(m)?,
@@ -347,7 +372,10 @@ fn session(sh: &Arc<Shared>, cfg: &Config, target: Target, label: &str, follow: 
             Ok(())
         }))?;
 
-        let size = item.Size()?;
+        let mut size = item.Size()?;
+        if let Some(d) = &dup {
+            (size.Width, size.Height) = (d.size.0 as i32, d.size.1 as i32);
+        }
         if size.Width < 64 || size.Height < 64 {
             bail!("Window is too small to record");
         }
@@ -364,12 +392,14 @@ fn session(sh: &Arc<Shared>, cfg: &Config, target: Target, label: &str, follow: 
         let _ = cap.SetIsBorderRequired(false);
         let _ = cap.SetIsCursorCaptureEnabled(true);
         let _ = cap.SetMinUpdateInterval(TimeSpan { Duration: SEC / cfg.fps as i64 - 20_000 });
-        cap.StartCapture()?;
+        if dup.is_none() {
+            cap.StartCapture()?;
+        }
 
         let timer = Timer::new()?;
         let keep = |sh: &Shared| (sh.config.lock().buffer_secs as i64 + 1) * SEC;
         sh.video.lock().reset(cfg.fps, out, vec![]);
-        sh.log(&format!("recording {label} {}x{} -> {}x{} @{} {} kbps with {}", size.Width, size.Height, out.0, out.1, cfg.fps, bitrate / 1000, enc.name));
+        sh.log(&format!("recording {label} {}x{} -> {}x{} @{} {} kbps with {}{}", size.Width, size.Height, out.0, out.1, cfg.fps, bitrate / 1000, enc.name, if dup.is_some() { ", without outline" } else { "" }));
         *sh.encoder.lock() = enc.name.clone();
 
         let mut epoch = None;
@@ -381,6 +411,18 @@ fn session(sh: &Arc<Shared>, cfg: &Config, target: Target, label: &str, follow: 
         loop {
             if sh.quit.load(Relaxed) || sh.paused.load(Relaxed) || sh.video_restart.load(Relaxed) || closed.load(Relaxed) {
                 break;
+            }
+            // Converting reuses the oldest picture, so it must not still be with the encoder.
+            if let Some(d) = dup.as_mut().filter(|_| enc.busy() < POOL - 1) {
+                let hold = matches!(target, Target::Window(h) if !in_front(h) || !fills(h, mon));
+                match d.next(hold)? {
+                    Next::Picture(t) => last = Some(conv.convert(&t)?),
+                    Next::Changed => {
+                        sh.log("screen size changed");
+                        break;
+                    }
+                    _ => {}
+                }
             }
             // Newest frame wins.
             let mut newest = None;
@@ -470,6 +512,11 @@ fn session(sh: &Arc<Shared>, cfg: &Config, target: Target, label: &str, follow: 
                     // The capture API's own "closed" event is not reliable for this.
                     let other_game = games::foreground_game(&cfg.games).is_some_and(|(f, _)| f != h);
                     if !IsWindow(Some(h)).as_bool() || other_game {
+                        break;
+                    }
+                    // The two ways of recording suit different windows, so start over if the game went in or out of full screen.
+                    if duplicate::needed() && in_front(h) && (!fills(h, mon) && dup.is_some() || fills(h, mon) && dup.is_none() && !cannot) {
+                        sh.log("the game changed between window and full screen");
                         break;
                     }
                 }
