@@ -39,7 +39,7 @@ const ENCODERS: &[(&str, &[&str])] = &[
 ];
 static WORKING: Mutex<Option<usize>> = Mutex::new(None);
 
-fn run(args: &[std::ffi::OsString], seconds: f64, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<()> {
+pub(crate) fn run(args: &[std::ffi::OsString], seconds: f64, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<()> {
     const NO_WINDOW: u32 = 0x0800_0000;
     const BELOW_NORMAL: u32 = 0x0000_4000;
     let mut child = Command::new(tool("ffmpeg"))

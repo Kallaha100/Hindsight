@@ -276,3 +276,35 @@ export function drawItem(c, w, h, t) {
   const b = r * 1.12
   return { x: t.x * w - b, y: t.y * h - b, w: b * 2, h: b * 2 }
 }
+
+/// Plays whole videos after each other with their own sound. Only the ones around the playhead are open.
+export class Reel extends Player {
+  tick() {
+    if (this.playing) {
+      this.pos = Math.max(this.pos, this.ctx.currentTime - this.t0)
+      if (this.pos >= this.length) { this.pos = this.length; this.pause(); return }
+      this.onTime(this.pos, true)
+    }
+    const now = this.at(this.pos)
+    for (const [id, v] of this.videos) {
+      if (!v) continue
+      const show = id === now?.seg.file
+      v.style.visibility = show ? 'visible' : 'hidden'
+      if (v.seeking || v.readyState < 1) continue
+      if (!show) {
+        // Ready at its first picture for when its turn comes.
+        if (!v.paused) v.pause()
+        if (v.currentTime > 0.001) v.currentTime = 0
+        continue
+      }
+      const off = Math.abs(v.currentTime - now.time)
+      if (this.playing) {
+        if (off > 0.2) v.currentTime = now.time + 0.04
+        else if (v.paused) v.play().catch(() => {})
+      } else {
+        if (!v.paused) v.pause()
+        if (off > 0.012) v.currentTime = now.time
+      }
+    }
+  }
+}

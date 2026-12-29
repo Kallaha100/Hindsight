@@ -35,7 +35,7 @@ pub struct MicInfo {
     pub default: bool,
 }
 
-fn enumerator() -> Result<IMMDeviceEnumerator> {
+pub(crate) fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { Ok(CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?) }
 }
 
@@ -46,24 +46,31 @@ unsafe fn device_id(d: &IMMDevice) -> Result<String> {
     Ok(s)
 }
 
-fn default_mic() -> Option<String> {
-    unsafe { device_id(&enumerator().ok()?.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?).ok() }
+/// Windows' default speaker or microphone.
+pub(crate) fn default_id(flow: EDataFlow) -> Option<String> {
+    unsafe { device_id(&enumerator().ok()?.GetDefaultAudioEndpoint(flow, eConsole).ok()?).ok() }
+}
+
+pub fn default_speaker() -> Option<String> {
+    default_id(eRender)
+}
+
+/// Id and name of every connected speaker or microphone.
+pub(crate) fn endpoints(flow: EDataFlow) -> Result<Vec<(String, String)>> {
+    unsafe {
+        let list = enumerator()?.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        let one = |i| -> Result<_> {
+            let d = list.Item(i)?;
+            Ok((device_id(&d)?, d.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string()))
+        };
+        Ok((0..list.GetCount()?).filter_map(|i| one(i).ok()).collect())
+    }
 }
 
 /// COM must be initialised on the calling thread.
 pub fn mics() -> Result<Vec<MicInfo>> {
-    unsafe {
-        let default = default_mic();
-        let list = enumerator()?.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
-        let mut out = vec![];
-        for i in 0..list.GetCount()? {
-            let d = list.Item(i)?;
-            let id = device_id(&d)?;
-            let name = d.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
-            out.push(MicInfo { default: Some(&id) == default.as_ref(), id, name });
-        }
-        Ok(out)
-    }
+    let default = default_id(eCapture);
+    Ok(endpoints(eCapture)?.into_iter().map(|(id, name)| MicInfo { default: Some(&id) == default.as_ref(), id, name }).collect())
 }
 
 fn outputs() -> Result<Vec<IAudioSessionManager2>> {
@@ -182,7 +189,7 @@ pub fn run(sh: Arc<Shared>) {
         let t = now();
 
         let want_mic = active && cfg.mic_enabled;
-        let mic_id = if want_mic { cfg.mic.clone().or_else(default_mic) } else { None };
+        let mic_id = if want_mic { wanted_mic(&cfg) } else { None };
         if mic.as_ref().is_some_and(|(id, s)| !want_mic || *id != mic_id || s.finished()) {
             mic = None;
             mic_retry = t + SEC;
@@ -249,6 +256,39 @@ pub fn run(sh: Arc<Shared>) {
     }
 }
 
+/// With the soundboard on, Windows' default may be its virtual microphone, which would record everything twice.
+fn wanted_mic(cfg: &Config) -> Option<String> {
+    if !cfg.soundboard.on {
+        return cfg.mic.clone().or_else(|| default_id(eCapture));
+    }
+    static CABLE: parking_lot::Mutex<Option<(i64, Option<crate::soundboard::Cable>)>> = parking_lot::Mutex::new(None);
+    let mut c = CABLE.lock();
+    if c.as_ref().is_none_or(|c| now() - c.0 > 10 * SEC) {
+        *c = Some((now(), crate::soundboard::cable()));
+    }
+    crate::soundboard::real_mic(cfg.mic.as_deref(), c.as_ref().and_then(|c| c.1.as_ref()))
+}
+
+/// Adds what the soundboard played as a track of its own.
+pub fn played(sh: &Shared, p: &crate::soundboard::Played) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (keep, off) = {
+        let c = sh.config.lock();
+        ((c.buffer_secs as i64 + 3) * SEC, c.excluded_apps.iter().any(|e| e == "soundboard"))
+    };
+    if off || sh.paused.load(Relaxed) {
+        return Ok(());
+    }
+    let mut f = std::fs::File::open(&p.file)?;
+    f.seek(SeekFrom::Start(p.from as u64 * 4))?;
+    let mut b = vec![];
+    f.take(p.frames as u64 * 4).read_to_end(&mut b)?;
+    let data = b.chunks_exact(2).map(|b| (i16::from_le_bytes([b[0], b[1]]) as f32 * p.gain) as i16).collect();
+    add_track(sh, "soundboard", "Soundboard", Kind::App);
+    sh.audio.lock().push("soundboard", Chunk { time: p.time, source: p.voice, data }, keep);
+    Ok(())
+}
+
 fn add_track(sh: &Shared, key: &str, name: &str, kind: Kind) {
     let mut a = sh.audio.lock();
     let t = a.tracks.entry(key.into()).or_insert_with(|| Track { name: name.into(), kind, chunks: Default::default(), level: 0.0, level_at: 0 });
@@ -276,9 +316,9 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
     }
 }
 
-struct Event(HANDLE);
+pub(crate) struct Event(pub HANDLE);
 impl Event {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         unsafe { Ok(Self(CreateEventW(None, false, false, None)?)) }
     }
 }

@@ -37,6 +37,7 @@ pub fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
                     "PAUSE" => 0x13,
                     "SCROLLLOCK" => 0x91,
                     _ if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0] as u32,
+                    _ if k.len() == 4 && k.starts_with("NUM") && k.as_bytes()[3].is_ascii_digit() => 0x60 + (k.as_bytes()[3] - b'0') as u32,
                     _ => match k.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
                         Some(n @ 1..=24) => 0x6F + n,
                         _ => return None,
@@ -207,7 +208,8 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl+F10"), Some((MOD_NOREPEAT | MOD_CONTROL, 0x79)));
         assert_eq!(parse_hotkey("alt + shift + s").unwrap().1, 0x53);
         assert!(parse_hotkey("F9").is_some());
-        for bad in ["", "Ctrl", "A", "Shift+A", "Ctrl+A+B", "Ctrl+F99", "Ctrl+Foo"] {
+        assert_eq!(parse_hotkey("Ctrl+Num7").unwrap().1, 0x67);
+        for bad in ["", "Ctrl", "A", "Shift+A", "Ctrl+A+B", "Ctrl+F99", "Num1", "Ctrl+Num", "Ctrl+Foo"] {
             assert!(parse_hotkey(bad).is_none(), "{bad}");
         }
     }

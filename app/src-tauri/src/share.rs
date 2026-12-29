@@ -39,7 +39,7 @@ impl Work {
             return Ok(c.clone());
         }
         let file = self.dir.join(format!("{}.mp4", safe_name(&self.edit.title)));
-        let job = render(&self.dir, &self.edit, &self.clips, &file, cancel, progress)?;
+        let job = render(&self.dir, &self.edit, &self.clips, &file, 1.0, cancel, progress)?;
         let thumb = self.dir.join("thumb.jpg");
         let thumb = thumbnail(&file, job.seconds, &thumb).is_ok().then_some(thumb);
         let clip = Clip { file, thumb, title: self.edit.title.clone(), seconds: job.seconds, width: job.size.0, height: job.size.1, fps: job.fps, tracks: job.tracks, ..original.clone() };

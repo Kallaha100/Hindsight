@@ -8,7 +8,8 @@
   import Slider from './Slider.svelte'
   import Hotkey from './Hotkey.svelte'
   import HowItWorks from './HowItWorks.svelte'
-  onMount(() => { refresh() }) // screens and microphones may have been plugged in since
+  let speech = $state(null)
+  onMount(() => { refresh(); call('speech_info').then((i) => (speech = i)) }) // screens and microphones may have been plugged in since
   let secs = $state(s.config.buffer_secs)
   let strength = $state(null) // while its slider is being dragged
   const screen = $derived(s.monitors.find((m) => m.id === s.config.monitor) ?? s.monitors.find((m) => m.primary))
@@ -66,6 +67,11 @@
       {#if s.update.version}<button class="main go" disabled={s.update.progress != null} onclick={installUpdate}>Update now</button>
       {:else}<button disabled={s.update.checking} onclick={() => call('check_update').catch(() => {})}>{s.update.checking ? 'Looking' : 'Check now'}</button>{/if}</div>
     <label class="row"><span>Look for updates by itself<small>Asks GitHub a few times a day. Nothing is installed until you say so.</small></span><input type="checkbox" class="switch" checked={s.config.check_updates} onchange={(e) => update({ check_updates: e.target.checked })} /></label>
+  </section>
+
+  <section><h2><Icon name="sparkle" size={20} />Beta features</h2>
+    <label class="row"><span>Try new features early<small>Adds two tabs. Soundboard plays sounds through your microphone, and Compilation puts clips and other videos together in one. They're still being tested, so expect a few rough edges. Turning this off keeps your sounds and your compilation.</small></span><input type="checkbox" class="switch" checked={s.config.beta} onchange={(e) => update({ beta: e.target.checked })} /></label>
+    {#if s.config.beta && speech?.ready}<div class="row"><span>Speech recognition for subtitles<small>Takes up {Math.round(speech.bytes / 1e6)} MB. If you remove it, it's downloaded again the next time you make subtitles.</small></span><button onclick={async () => { try { await call('speech_remove') } catch {} speech = await call('speech_info') }}><Icon name="trash" size={16} />Remove</button></div>{/if}
   </section>
 
   <section><h2><Icon name="info" size={20} />How Hindsight works</h2><HowItWorks />

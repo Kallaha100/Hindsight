@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod compile;
 mod edit;
 mod share;
+mod soundboard;
 mod supervisor;
 mod update;
 
@@ -28,11 +30,13 @@ struct App {
     exporting: edit::Exporting,
     picked: edit::Picked,
     updates: update::Updates,
+    soundboard: soundboard::Soundboard,
+    comp: compile::Compiling,
 }
 impl App {
-    /// A clip is being exported or shared right now.
+    /// A clip or compilation is being worked on right now.
     fn is_busy(&self) -> bool {
-        self.exporting.active() || self.share.active()
+        self.exporting.active() || self.share.active() || self.comp.active()
     }
 }
 type Res<T> = Result<T, String>;
@@ -82,28 +86,41 @@ fn info(app: AppHandle, st: State<App>) -> Info {
     // A fresh thread, because COM setup belongs to the thread that uses it.
     let mics = std::thread::spawn(|| {
         let _com = recorder::Com::init();
-        recorder::audio::mics().unwrap_or_default()
+        let c = recorder::soundboard::cable();
+        (recorder::audio::mics().unwrap_or_default(), c)
     });
+    let (mut mics, cable) = mics.join().unwrap_or_default();
+    // The soundboard's own output is not a microphone to record.
+    if st.config.lock().soundboard.on {
+        mics.retain(|m| cable.as_ref().is_none_or(|c| c.capture != m.id));
+    }
     Info {
         config: st.config.lock().clone(),
         monitors: recorder::video::monitors(),
-        mics: mics.join().unwrap_or_default(),
+        mics,
         paused: *st.paused.lock(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
     }
 }
 
 #[tauri::command(async)]
-fn set_config(app: AppHandle, st: State<App>, config: Config) -> Res<Config> {
+fn set_config(app: AppHandle, config: Config) -> Res<Config> {
+    change_config(&app, config)
+}
+
+fn change_config(app: &AppHandle, config: Config) -> Res<Config> {
+    let st = app.state::<App>();
     let config = config.sanitized();
     if recorder::ui::parse_hotkey(&config.hotkey).is_none() {
         return Err("That hotkey can't be used. Combine Ctrl, Alt or Win with another key.".into());
     }
+    soundboard::check_hotkeys(&config)?;
     fs::create_dir_all(&config.clips_dir).map_err(|e| format!("Can't use that folder: {e}"))?;
     let _ = app.asset_protocol_scope().allow_directory(&config.clips_dir, true);
-    store(&config_path(&app), &config)?;
+    store(&config_path(app), &config)?;
     *st.config.lock() = config.clone();
     st.sup.send(&Command::Config { config: Box::new(config.clone()) });
+    soundboard::apply(app, &config);
     Ok(config)
 }
 
@@ -248,17 +265,17 @@ fn delete(st: &App, file: &Path) -> Res<()> {
 
 #[tauri::command]
 fn reveal(st: State<App>, file: Option<PathBuf>) -> Res<()> {
+    if let Some(f) = file {
+        return show_in_folder(&compile::video(&st, &f)?);
+    }
+    let d = st.config.lock().clips_dir.clone();
+    fs::create_dir_all(&d).map_err(text)?;
+    std::process::Command::new("explorer.exe").arg(d).spawn().map(|_| ()).map_err(text)
+}
+
+fn show_in_folder(file: &Path) -> Res<()> {
     use std::os::windows::process::CommandExt;
-    let mut c = std::process::Command::new("explorer.exe");
-    match file {
-        Some(f) => c.raw_arg(format!("/select,\"{}\"", own_clip(&st, &f)?.display())),
-        None => {
-            let d = st.config.lock().clips_dir.clone();
-            fs::create_dir_all(&d).map_err(text)?;
-            c.arg(d)
-        }
-    };
-    c.spawn().map(|_| ()).map_err(text)
+    std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", file.display())).spawn().map(|_| ()).map_err(text)
 }
 
 #[tauri::command(async)]
@@ -282,14 +299,15 @@ fn open_window(app: &AppHandle) {
     // Built on demand and destroyed on close, so the tray app stays small.
     let app = app.clone();
     std::thread::spawn(move || {
-        let _ = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+        // Tests stay out of the way of whatever the user is doing.
+        let aside = std::env::var_os("HINDSIGHT_DATA").and(std::env::var_os("HINDSIGHT_TEST_ASIDE")).is_some();
+        let w = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
             .title("Hindsight")
             .inner_size(1180.0, 780.0)
             .min_inner_size(860.0, 600.0)
-            .center()
             .theme(Some(tauri::Theme::Dark))
-            .background_color(tauri::window::Color(23, 24, 28, 255))
-            .build();
+            .background_color(tauri::window::Color(23, 24, 28, 255));
+        let _ = if aside { w.position(-9000.0, -9000.0).focused(false).skip_taskbar(true) } else { w.center() }.build();
     });
 }
 
@@ -310,7 +328,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![info, set_config, begin, save_clip, set_paused, set_autostart, clips, delete_clips, reveal, pick_folder, pick_game, share::share, share::share_info, share::set_share_limit, share::share_edit, share::share_again, share::share_drag, share::share_copy, edit::track_audio, edit::clean_audio, edit::load_edit, edit::store_edit, edit::filmstrip, edit::pick_sound, edit::sound_audio, edit::export_edit, edit::cancel_export, update::update_status, update::check_update, update::install_update])
+        .invoke_handler(tauri::generate_handler![info, set_config, begin, save_clip, set_paused, set_autostart, clips, delete_clips, reveal, pick_folder, pick_game, share::share, share::share_info, share::set_share_limit, share::share_edit, share::share_again, share::share_drag, share::share_copy, edit::track_audio, edit::clean_audio, edit::load_edit, edit::store_edit, edit::filmstrip, edit::pick_sound, edit::sound_audio, edit::export_edit, edit::cancel_export, update::update_status, update::check_update, update::install_update, soundboard::soundboard_info, soundboard::soundboard_on, soundboard::soundboard_add, soundboard::soundboard_remove, soundboard::soundboard_play, soundboard::soundboard_stop, soundboard::install_cable, soundboard::open_page, compile::comp_load, compile::comp_store, compile::comp_pick, compile::comp_import, compile::comp_render, compile::comp_save_to, compile::comp_pictures, compile::comp_size, compile::comp_save, compile::comp_show, compile::comp_cancel, compile::comp_listen, compile::speech_info, compile::speech_get, compile::speech_remove])
         .setup(move |app| {
             let h = app.handle().clone();
             let config = load(&config_path(&h));
@@ -321,8 +339,9 @@ fn main() {
             if ready {
                 sup.start(config.clone());
             }
-            app.manage(App { config: Mutex::new(config), paused: Mutex::new(false), sup, share: Default::default(), exporting: Default::default(), picked: Default::default(), updates: Default::default() });
+            app.manage(App { config: Mutex::new(config.clone()), soundboard: Default::default(), paused: Mutex::new(false), sup, share: Default::default(), exporting: Default::default(), picked: Default::default(), updates: Default::default(), comp: Default::default() });
             update::start(h.clone());
+            soundboard::apply(&h, &config);
             fix_autostart(&h);
 
             let open = MenuItem::with_id(app, "open", "Open Hindsight", true, None::<&str>)?;

@@ -232,14 +232,14 @@ fn fit(a: f64, b: f64, len: f64) -> (f64, f64) {
 const NONE: f64 = 0.01;
 
 /// Sound fades. Never less than 4 ms, which stops clicks where sound is cut mid-wave.
-fn sound_fades(a: f64, b: f64, len: f64) -> String {
+pub(crate) fn sound_fades(a: f64, b: f64, len: f64) -> String {
     let (a, b) = fit(a, b, len);
     let (a, b) = (a.max(0.004), b.max(0.004));
     format!("afade=t=in:d={a:.5},afade=t=out:st={:.5}:d={b:.5}", (len - b).max(0.0))
 }
 
 /// Picture fades, each with a comma in front. `extra` goes to the filter as is.
-fn picture_fades(a: f64, b: f64, len: f64, extra: &str) -> String {
+pub(crate) fn picture_fades(a: f64, b: f64, len: f64, extra: &str) -> String {
     let (a, b) = fit(a, b, len);
     let mut s = String::new();
     if a >= NONE {
@@ -425,13 +425,14 @@ pub fn build(e: &Edit, clips: &[Clip], cleaned: &BTreeMap<PathBuf, PathBuf>) -> 
         let len = o.end - first / fps as f64;
         let fades = picture_fades(o.fade_in, o.fade_out, len, ":alpha=1");
         if !fades.is_empty() {
-            let frames = (len.min(seconds + 1.0) * fps as f64).ceil().max(1.0);
+            // Never past the end, or the picture underneath would go on for as long.
+            let frames = (len * fps as f64).ceil().min(frames_total as f64 - first).max(1.0);
             write!(g, ",loop=loop=-1:size=1,settb=1/{fps},setpts=N,trim=end_frame={frames}{fades},setpts=PTS+{first}")?;
         }
         writeln!(g, "[q{j}];")?;
         writeln!(g, "[p{j}][q{j}]overlay=0:0:format=yuv420:enable='gte(t,{:.4})*lt(t,{:.4})'[p{}];", o.start, o.end, j + 1)?;
     }
-    write!(g, "[p{}]format=yuv420p[vout]", e.overlays.len())?;
+    write!(g, "[p{}]trim=end_frame={frames_total},format=yuv420p[vout]", e.overlays.len())?;
 
     // Added sounds share one extra track, so the clip can be edited again later.
     let sounds: Vec<&Sound> = e.sounds.iter().filter(|s| s.volume > 0.001 && s.start < seconds && s.seconds > 0.01).collect();
@@ -472,8 +473,8 @@ impl Drop for Temp {
     }
 }
 
-/// Makes the edited video at full quality. `work` is a folder for temporary files.
-pub fn render(work: &Path, e: &Edit, clips: &[Clip], out: &Path, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<Job> {
+/// Makes the edited video. `work` is a folder for temporary files, and `quality` 1 is as good as a recording.
+pub fn render(work: &Path, e: &Edit, clips: &[Clip], out: &Path, quality: f64, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<Job> {
     let mut cleaned = BTreeMap::new();
     if e.clean_mic {
         for s in &e.segments {
@@ -503,7 +504,7 @@ pub fn render(work: &Path, e: &Edit, clips: &[Clip], out: &Path, cancel: &Atomic
         after.extend(["-c:a", "aac", "-b:a", "192k"].map(Into::into));
     }
     after.extend(["-map_metadata", "-1", "-movflags", "+faststart"].map(Into::into));
-    let bps = auto_bitrate(job.size.0, job.size.1, job.fps) as u64;
+    let bps = (auto_bitrate(job.size.0, job.size.1, job.fps) as f64 * quality) as u64;
     encode_with(&before, &after, bps, job.fps, out, job.seconds, cancel, progress)?;
     Ok(job)
 }
@@ -513,7 +514,7 @@ pub fn export(dir: &Path, e: &Edit, clips: &[Clip], cancel: &AtomicBool, progres
     let tmp = Temp(meta_dir(dir).join(format!("tmp-edit-{}", chrono::Local::now().timestamp_micros())));
     fs::create_dir_all(&tmp.0)?;
     let part = tmp.0.join("out.mp4");
-    let job = render(&tmp.0, e, clips, &part, cancel, progress)?;
+    let job = render(&tmp.0, e, clips, &part, 1.0, cancel, progress)?;
     let title = match e.title.trim() {
         "" => "Edited clip",
         t => t,

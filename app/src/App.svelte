@@ -3,7 +3,10 @@
   import Setup from './Setup.svelte'
   import Home from './Home.svelte'
   import Settings from './Settings.svelte'
+  import Soundboard from './Soundboard.svelte'
   import Editor from './Editor.svelte'
+  import Compilation from './Compilation.svelte'
+  import { c, complete } from './comp.svelte.js'
   import Icon from './Icon.svelte'
   let view = $state('clips')
   init()
@@ -17,6 +20,8 @@
 {#if s.ready}
   {#if !s.config.setup_done}
     <Setup />
+  {:else if c.editing}
+    {#key c.editing.id}<Editor clip={c.editing.clip} nested={{ edit: c.editing.edit, title: c.editing.title, done: complete, leave: () => (c.editing = null) }} />{/key}
   {:else if s.editing}
     {#key s.editing.file}<Editor clip={s.editing} />{/key}
   {:else}
@@ -24,6 +29,8 @@
       <header>
         <nav>
           <button class="tab" aria-current={view === 'clips' ? 'page' : undefined} onclick={() => (view = 'clips')}><Icon name="clips" />Clips</button>
+          {#if s.config.beta}<button class="tab" aria-current={view === 'board' ? 'page' : undefined} onclick={() => (view = 'board')}><Icon name="board" />Soundboard</button>
+            <button class="tab" aria-current={view === 'comp' ? 'page' : undefined} onclick={() => (view = 'comp')}><Icon name="comp" />Compilation</button>{/if}
           <button class="tab" aria-current={view === 'settings' ? 'page' : undefined} onclick={() => (view = 'settings')}><Icon name="settings" />Settings</button>
         </nav>
         <span class="state"><i class={{ on: s.status.state === 'recording' && !s.paused }}></i>{label}</span>
@@ -35,7 +42,7 @@
         <div class="alert news"><span><b>Hindsight {s.update.version} is ready.</b> {s.update.progress == null ? s.update.notes || 'You have ' + s.update.current + '.' : s.update.progress < 1 ? `Downloading, ${Math.round(s.update.progress * 100)}%` : 'Installing. Hindsight will start again by itself.'}</span>
           <button class="main" disabled={s.update.progress != null} onclick={installUpdate}>Update now</button></div>
       {/if}
-      <main>{#if view === 'clips'}<Home />{:else}<Settings />{/if}</main>
+      {#if view === 'comp' && s.config.beta}<Compilation />{:else}<main>{#if view === 'clips'}<Home />{:else if view === 'board' && s.config.beta}<Soundboard />{:else}<Settings />{/if}</main>{/if}
     </div>
   {/if}
 {/if}

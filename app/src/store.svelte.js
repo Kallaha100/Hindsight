@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 export const s = $state({
   ready: false, config: null, monitors: [], mics: [], paused: false, autostart: false,
   status: { state: 'starting', detail: '', buffered: 0, tracks: [], hotkey_error: null, encoder: '' },
-  clips: [], saving: false, last: null, note: null, editing: null, update: {},
+  clips: [], saving: false, last: null, note: null, editing: null, update: {}, board: null,
 })
 
 // Level history for the timeline: plain data, read by the canvas each frame.
@@ -30,6 +30,7 @@ export async function refresh() {
   const i = await call('info')
   Object.assign(s, { config: i.config, monitors: i.monitors, mics: i.mics, paused: i.paused, autostart: i.autostart })
 }
+export async function loadBoard() { s.board = await call('soundboard_info') }
 export async function loadClips() { s.clips = await call('clips') }
 
 export const src = (p) => convertFileSrc(p)
@@ -64,6 +65,8 @@ export async function init() {
   await listen('update', (e) => { s.update = e.payload })
   s.update = await invoke('update_status')
   await listen('recorder', (e) => onEvent(e.payload))
+  await listen('soundboard', (e) => { if (s.board) s.board.status = e.payload })
+  await listen('soundboard-taken', (e) => { if (s.board) s.board.taken = e.payload })
   await listen('config', (e) => { s.config = e.payload }) // changed from the Share window
   await listen('paused', (e) => { s.paused = e.payload; history.clear() })
   await refresh()

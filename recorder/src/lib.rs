@@ -1,5 +1,6 @@
 //! Background recorder. Runs in its own process and talks JSON lines over stdin/stdout.
 pub mod audio;
+pub mod compile;
 pub mod config;
 pub mod denoise;
 pub mod edit;
@@ -10,6 +11,8 @@ pub mod ring;
 pub mod save;
 pub mod selftest;
 pub mod share;
+pub mod soundboard;
+pub mod speech;
 pub mod ui;
 pub mod util;
 pub mod video;
@@ -28,6 +31,8 @@ pub enum Command {
     Config { config: Box<Config> },
     Save,
     Pause { on: bool },
+    /// The soundboard just played this.
+    Played { part: soundboard::Played },
     Quit,
 }
 
@@ -124,7 +129,12 @@ impl Drop for Com {
 /// AMD's encoder polls with short sleeps. Windows stretches those to 15.6 ms for programs without a
 /// visible window, which halves its speed after a few seconds. Ask for normal precision instead.
 fn precise_timers() {
-    use windows::Win32::Media::timeBeginPeriod;
+    full_speed();
+    unsafe { windows::Win32::Media::timeBeginPeriod(1) };
+}
+
+/// Windows slows down programs without a visible window. Sound must not wait for that.
+pub fn full_speed() {
     use windows::Win32::System::Threading::*;
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -133,7 +143,6 @@ fn precise_timers() {
     };
     unsafe {
         let _ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &keep as *const _ as _, std::mem::size_of_val(&keep) as u32);
-        timeBeginPeriod(1);
     }
 }
 
@@ -276,6 +285,11 @@ pub fn run_process(config: Config, has_parent: bool) {
                     let mut v = sh.video.lock();
                     let (f, z) = (v.fps, v.size);
                     v.reset(f, z, vec![]);
+                }
+            }
+            Ok(Command::Played { part }) => {
+                if let Err(e) = audio::played(&sh, &part) {
+                    sh.log(&format!("soundboard: {e:#}"));
                 }
             }
             Ok(Command::Quit) => break,

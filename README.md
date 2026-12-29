@@ -26,7 +26,7 @@ $env:CARGO_TARGET_DIR = "$env:USERPROFILE\.cargo-target\hindsight"   # avoids Wi
 cd app; npm install; npx tauri build --no-bundle
 ```
 
-Put an LGPL build of `ffmpeg.exe` in `tools/` first. It is too large to keep here.
+Put an LGPL build of `ffmpeg.exe` in `tools/` first. It is too large to keep here. Also put `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll` and `vcomp140.dll` from Visual Studio's `VC/Redist/MSVC/<version>/x64` in `tools/runtime/`. Speech recognition needs them, and not every PC has them.
 
 GPU test (self-contained exe, needs `tools\ffmpeg.exe` next to it):
 
@@ -48,6 +48,13 @@ This runs the tests, builds the installer, signs it, uploads the code and publis
 
 - [FFmpeg](https://ffmpeg.org) (LGPL 3, `tools/FFMPEG-LICENSE.txt`), an unchanged build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), where its source and build scripts are. It is a separate program that you can replace with your own build.
 - [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT, `tools/DEEPFILTERNET-LICENSE.txt`)
+- [whisper.cpp](https://github.com/ggml-org/whisper.cpp), OpenAI's Whisper large-v3-turbo and Silero VAD (MIT), downloaded from GitHub and Hugging Face the first time someone makes subtitles
 - [Tauri](https://tauri.app) and [Svelte](https://svelte.dev)
 
 Sound edits (`app/src/sound.js`, `curve` in `recorder/src/edit.rs`) are kept per part and track in seconds of the original clip, so they follow the footage. The two must stay the same, or the preview and the saved clip will differ.
+
+The soundboard is a beta feature, switched on in Settings (`recorder/src/soundboard.rs`). It mixes the microphone with sounds and plays both into a virtual cable, whose other end other programs use as a microphone. It runs in the app and not in the recorder, so a recorder restart never cuts the voice. It works with VB-CABLE by VB-Audio (donationware, www.vb-cable.com, downloaded from VB-Audio only when needed and checked against a fixed SHA-256) or the microphone Steam installs. Check it with real devices: `cargo test -p recorder --lib -- --ignored real_devices --nocapture`.
+
+The compilation maker is a beta feature too (`app/src/comp.svelte.js`, `app/src/Compilation.svelte`, `recorder/src/compile.rs`). It is kept in `.hindsight/compilation`. A video that was edited in it is rendered to a file there, so the timeline only plays ordinary files. Saving encodes each video on its own at the final size, with its texts and subtitles, and joins them without encoding again. Texts and subtitles are kept in seconds of the video they belong to, so they follow it. `app/src/subs.js` draws subtitles for both the preview and the saved video.
+
+Subtitles (`recorder/src/speech.rs`) cut the silence out of the microphone, the Discord track or the sound of an outside video, send everything that is left through Whisper once at idle priority, and put every word back where it was said. The downloads are pinned by SHA-256 in `app/src-tauri/src/compile.rs`. Real tests: `cargo test -p recorder -- --include-ignored compile speech`, with Whisper's folder in `HINDSIGHT_SPEECH` and a recording in `HINDSIGHT_SPEECH_WAV` for the speech part.

@@ -19,6 +19,7 @@ const read = (cmd, args) => execFileSync(cmd, args, { cwd: root, env }).toString
 
 if (!fs.existsSync(key)) stop('The signing key is missing: ' + key)
 if (!fs.existsSync(path.join(root, 'tools', 'ffmpeg.exe'))) stop('tools/ffmpeg.exe is missing')
+for (const f of ['msvcp140', 'vcruntime140', 'vcruntime140_1', 'vcomp140']) if (!fs.existsSync(path.join(root, 'tools', 'runtime', f + '.dll'))) stop(`tools/runtime/${f}.dll is missing`)
 if (read('git', ['branch', '--show-current']) !== 'main') stop('Switch to the main branch first')
 if (read('git', ['tag', '-l', tag])) stop(tag + ' was already released')
 

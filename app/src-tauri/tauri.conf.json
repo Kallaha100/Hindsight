@@ -18,7 +18,7 @@
     "homepage": "https://github.com/Kallaha100/Hindsight",
     "targets": ["nsis"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
-    "resources": { "../../tools/ffmpeg.exe": "tools/ffmpeg.exe", "../../tools/FFMPEG-LICENSE.txt": "tools/FFMPEG-LICENSE.txt", "../../tools/DEEPFILTERNET-LICENSE.txt": "tools/DEEPFILTERNET-LICENSE.txt" }
+    "resources": { "../../tools/ffmpeg.exe": "tools/ffmpeg.exe", "../../tools/runtime/*.dll": "tools/runtime/", "../../tools/FFMPEG-LICENSE.txt": "tools/FFMPEG-LICENSE.txt", "../../tools/DEEPFILTERNET-LICENSE.txt": "tools/DEEPFILTERNET-LICENSE.txt" }
   },
   "plugins": {
     "updater": {

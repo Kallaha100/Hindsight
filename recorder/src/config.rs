@@ -10,6 +10,38 @@ pub enum Mode {
     Game,
 }
 
+/// One sound on the soundboard. The sound itself is kept as `<id>.pcm` in the sounds folder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sound {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub hotkey: Option<String>,
+    /// Volume, 0 to 200.
+    pub percent: u32,
+    pub seconds: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Soundboard {
+    pub on: bool,
+    /// The real microphone. Filled in from `Config::mic`.
+    #[serde(skip)]
+    pub mic: Option<String>,
+    pub mic_percent: u32,
+    /// Play the sounds in your own headphones too.
+    pub hear: bool,
+    pub hear_percent: u32,
+    pub stop_hotkey: Option<String>,
+    pub sounds: Vec<Sound>,
+}
+impl Default for Soundboard {
+    fn default() -> Self {
+        Self { on: false, mic: None, mic_percent: 100, hear: true, hear_percent: 60, stop_hotkey: None, sounds: vec![] }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -44,6 +76,9 @@ pub struct Config {
     pub setup_done: bool,
     /// Ask GitHub now and then if there is a newer version.
     pub check_updates: bool,
+    /// Show features that are still being tried out.
+    pub beta: bool,
+    pub soundboard: Soundboard,
 }
 
 impl Default for Config {
@@ -70,6 +105,8 @@ impl Default for Config {
             sound: true,
             setup_done: false,
             check_updates: true,
+            beta: false,
+            soundboard: Default::default(),
         }
     }
 }
@@ -83,6 +120,17 @@ impl Config {
         self.bitrate_kbps = self.bitrate_kbps.map(|b| b.clamp(1_000, 100_000));
         self.clean_percent = self.clean_percent.clamp(10, 100);
         self.share_mb = self.share_mb.clamp(2, 2000);
+        let b = &mut self.soundboard;
+        b.on &= self.beta;
+        b.mic_percent = b.mic_percent.min(200);
+        b.hear_percent = b.hear_percent.min(200);
+        b.sounds.truncate(100);
+        for s in &mut b.sounds {
+            s.percent = s.percent.min(200);
+            s.name = s.name.chars().take(60).collect();
+        }
+        // An id becomes a file name.
+        b.sounds.retain(|s| !s.id.is_empty() && s.id.chars().all(|c| c.is_ascii_alphanumeric()));
         for list in [&mut self.excluded_apps, &mut self.games] {
             list.iter_mut().for_each(|s| *s = s.to_lowercase());
         }

@@ -6,15 +6,16 @@
   import { s, call, src, time, loadClips, note } from './store.svelte.js'
   import { Player, drawItem, drawFaded, zoomAt, windowOf, fadeAt, fit, shapePath, SHAPES, CURVES } from './player.js'
   import { whole, levelAt, shown as blocks, curve, take } from './sound.js'
+  import { buildRequest, freshEdit, shapeOf, widthOf } from './request.js'
   import Icon from './Icon.svelte'
   import Slider from './Slider.svelte'
-  let { clip } = $props()
+  /// `nested` is set while editing one video of a compilation: { edit, title, done(edit, title), leave() }.
+  let { clip, nested = null } = $props()
 
   let n = 0
   const uid = () => ++n
   const start = $state.snapshot(clip)
-  const wasClean = start.tracks.find((t) => t.cleaned)
-  const fresh = () => ({ segments: [{ id: 1, file: start.file, start: 0, end: start.seconds, fade_in: 0, fade_out: 0 }], volumes: {}, crop: null, cropX: 0.5, texts: [], zooms: [], sounds: [], clean_mic: !!wasClean, clean_percent: wasClean?.clean_percent ?? s.config.clean_percent })
+  const fresh = () => freshEdit(start, s.config.clean_percent)
   const untouched = JSON.stringify(fresh())
   uid()
   let edit = $state(fresh())
@@ -24,7 +25,7 @@
   let past = $state([]), future = $state([])
   let pos = $state(0), playing = $state(false), loading = $state(true)
   let sel = $state(null) // { kind: 'part' | 'text' | 'zoom' | 'sound', id }
-  let job = $state(null), picker = $state()
+  let job = $state(null), picker = $state(), asking = $state()
   let stage, overlay = $state(), strip = $state(), pane = $state(), timeline = $state(), waves = $state({}), film = $state(), ruler = $state()
   let stageW = $state(0), stageH = $state(0), frozen = $state(null), viewW = $state(0), viewL = $state(0)
   let level = $state(1), showCuts = $state(true) // how far the timeline is zoomed in, and whether removed footage is on it
@@ -68,8 +69,8 @@
   const box = $derived.by(() => { const w = Math.min(stageW, stageH * aspect); return { w, h: w / aspect } })
   // The 16:9 crop only makes sense for screens wider than that.
   const CROPS = [[null, 'full', 'Full'], ...(aspect > 1.85 ? [['16:9', 'wide', '16:9']] : []), ['9:16', 'tall', 'Vertical 9:16']]
-  const ratio = $derived((edit.crop ?? '9:16').split(':').map(Number))
-  const outW = $derived(edit.crop ? Math.min(Math.floor((start.height * ratio[0]) / ratio[1]), start.width) & ~1 : start.width)
+  const ratio = $derived(shapeOf(edit))
+  const outW = $derived(widthOf(edit, start))
   const frame = $derived.by(() => { const w = (box.w * outW) / start.width; return { w, left: (box.w - w) * (edit.crop ? edit.cropX : 0) } })
   const part = $derived(sel?.kind === 'part' ? edit.segments.findIndex((x) => x.id === sel.id) : -1)
   /// The sound track being worked on, and the selected piece of it.
@@ -154,7 +155,8 @@
   let ready = $state(false), changed = $state(false), stored = null, timer
   const isFresh = () => JSON.stringify($state.snapshot(edit)) === untouched && title === start.title
   async function resume() {
-    const v = await invoke('load_edit', { file: start.file }).catch(() => null)
+    const v = nested ? $state.snapshot(nested) : await invoke('load_edit', { file: start.file }).catch(() => null)
+    if (nested) title = nested.title
     if (v?.edit) {
       // Clips are found by name, in case the folder was moved.
       const base = (f) => f.split(/[\\/]/).pop(), e = { ...fresh(), ...v.edit }
@@ -179,12 +181,17 @@
   function remember() {
     clearTimeout(timer)
     const now = JSON.stringify([$state.snapshot(edit), title])
-    if (!ready || now === stored) return Promise.resolve()
+    if (nested || !ready || now === stored) return Promise.resolve()
     stored = now
     return invoke('store_edit', { file: start.file, edit: isFresh() ? null : { title, edit: $state.snapshot(edit) } }).catch((e) => note(String(e), true))
   }
   $effect(() => { if (!ready) return; void [JSON.stringify(edit), title]; untrack(() => { changed = !isFresh() }); clearTimeout(timer); timer = setTimeout(remember, 400) })
-  async function leave() { player.pause(); await remember(); await loadClips(); s.editing = null }
+  async function leave() {
+    if (nested) { player.pause(); return JSON.stringify([$state.snapshot(edit), title]) === stored ? nested.leave() : asking.showModal() }
+    player.pause(); await remember(); await loadClips(); s.editing = null
+  }
+  /// Hands the edit back to the compilation.
+  function complete() { settle(); nested.done(JSON.stringify($state.snapshot(edit)) === untouched ? null : $state.snapshot(edit), title.trim() || start.title) }
   function reset() { mark(); edit = fresh(); title = start.title; sel = null; after() }
 
   const hasMic = $derived(tracks.some((t) => t.kind === 'mic'))
@@ -667,16 +674,7 @@
   $effect(() => { const x = toX(pos) * scale; untrack(() => { if (pane && !frozen && !holding && (x < viewL - 1 || x > viewL + viewW + 1)) pane.scrollLeft = x - (playing ? 40 : viewW / 2) }) })
 
   // ---- saving ----
-  function request() {
-    const cv = document.createElement('canvas'); cv.width = outW; cv.height = start.height
-    const c = cv.getContext('2d')
-    const texts = edit.texts.filter((t) => t.text.trim()).map((t) => {
-      c.clearRect(0, 0, cv.width, cv.height); drawItem(c, cv.width, cv.height, t)
-      return { png: cv.toDataURL('image/png').split(',')[1], start: t.start, end: t.end >= total - 0.01 && !t.fade_out ? t.end + 1 : t.end, fade_in: t.fade_in, fade_out: t.fade_out }
-    })
-    const e = $state.snapshot(edit)
-    return { title: title.trim() || start.title, segments: e.segments, volumes: e.volumes, crop_x: e.crop ? e.cropX : null, crop_shape: [...ratio], texts, zooms: e.zooms, sounds: e.sounds.map((a) => ({ file: a.file, start: a.start, offset: a.offset, seconds: a.end - a.start, volume: a.volume, fade_in: a.fade_in, fade_out: a.fade_out })), clean_mic: e.clean_mic, clean_percent: e.clean_percent }
-  }
+  const request = () => buildRequest($state.snapshot(edit), start, title.trim() || start.title)
   const settle = () => { player.pause(); if (document.activeElement instanceof HTMLElement) document.activeElement.blur() }
   async function save() {
     settle(); job = { value: 0 }
@@ -692,7 +690,7 @@
   }
 
   function keys(e) {
-    if (job || picker?.open || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && e.target.type !== 'range') return
+    if (job || picker?.open || asking?.open || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && e.target.type !== 'range') return
     const k = e.key.toLowerCase()
     // Space always plays, also when a button was clicked last. Enter still presses that button.
     if (k === ' ') { e.preventDefault(); e.stopPropagation(); if (!e.repeat && !loading) playing ? player.pause() : player.play(); return }
@@ -727,7 +725,7 @@
 <svelte:window onkeydowncapture={keys} onkeyup={(e) => e.key.toLowerCase() === 'm' && punchOut()} onblur={punchOut} />
 <div class="editor">
   <header>
-    <button class="plain square" onclick={leave} aria-label="Back" title="Back to your clips"><Icon name="back" size={20} /></button>
+    <button class="plain square" onclick={leave} aria-label="Back" title={nested ? 'Back to the compilation' : 'Back to your clips'}><Icon name="back" size={20} /></button>
     <input type="text" bind:value={title} aria-label="Name" onkeydown={(e) => e.key === 'Enter' && e.target.blur()} maxlength="80" spellcheck="false" />
     <div class="seg" role="group" aria-label="Shape">
       {#each CROPS as [v, icon, l]}<button aria-pressed={edit.crop === v} onclick={() => { if (edit.crop !== v) { mark(); edit.crop = v } }}><Icon name={icon} />{l}</button>{/each}
@@ -735,7 +733,8 @@
     <span class="grow"></span>
     <button class="plain square" onclick={() => call('reveal', { file: start.file })} aria-label="Show in folder" title="Show the full clip in its folder"><Icon name="folder" /></button>
     {#if changed}<button class="plain" onclick={reset} title="Go back to the full clip. Undo brings your edit back.">Start over</button>{/if}
-    <button onclick={save} disabled={!!job || loading}><Icon name="save" />Save as new clip</button><button class="main" onclick={share} disabled={!!job || loading} title="Send a small copy. Your clips stay as they are."><Icon name="share" />Share</button>
+    {#if nested}<button class="main" onclick={complete} disabled={loading} title="Use this in the compilation. The full video is never changed."><Icon name="check" />Complete</button>
+    {:else}<button onclick={save} disabled={!!job || loading}><Icon name="save" />Save as new clip</button><button class="main" onclick={share} disabled={!!job || loading} title="Send a small copy. Your clips stay as they are."><Icon name="share" />Share</button>{/if}
   </header>
 
   <div class="work">
@@ -899,6 +898,11 @@
     <div class="grid">{#each s.clips as c (c.file)}<button onclick={() => add(c)}>{#if c.thumb}<img src={src(c.thumb)} alt="" />{/if}<span>{c.title}</span><span class="soft">{time(c.seconds)}</span></button>{/each}</div></div>
 </dialog>
 
+<dialog class="asking" bind:this={asking} onclick={(e) => e.target === asking && asking.close()}>
+  <div class="pick"><h2>Use your changes?</h2><p class="soft">You changed this video. The compilation still has it the way it was.</p>
+    <div class="row"><button onclick={() => { asking.close(); nested.leave() }}>Throw away</button><button class="main" onclick={() => { asking.close(); complete() }}><Icon name="check" />Complete</button></div></div>
+</dialog>
+
 {#if job}<div class="busy" role="status"><div><h2>Saving your clip</h2><div class="bar"><i style="width:{job.value * 100}%"></i></div><button onclick={() => call('cancel_export')}>Cancel</button></div></div>{/if}
 
 <style>
@@ -969,6 +973,7 @@
   .head { position: absolute; top: 8px; bottom: 0; width: 2px; margin-left: -1px; background: var(--hot); pointer-events: none; z-index: 2; }
   .load { position: absolute; top: 92px; left: 8px; }
   dialog { border: 0; padding: 0; background: var(--raised); color: var(--text); border-radius: 14px; width: min(760px, 90vw); } dialog::backdrop { background: #0b0c0ed0; } dialog:focus-visible { outline: 0; }
+  .asking { width: min(400px, 90vw); } .asking p { margin: 8px 0 20px; } .asking .row { display: flex; justify-content: flex-end; gap: 10px; }
   .pick { padding: 20px; } .ph { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 14px; max-height: 60vh; overflow-y: auto; padding: 3px; }
   .grid button { text-align: left; padding: 8px; display: flex; flex-direction: column; align-items: stretch; gap: 0; background: none; min-width: 0; } .grid img { width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #000; border-radius: 5px; margin-bottom: 6px; }

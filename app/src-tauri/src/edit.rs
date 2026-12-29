@@ -1,4 +1,5 @@
 //! Editor support: sound for the preview, and saving an edit as a new clip.
+use crate::compile::video;
 use crate::{all_clips, own_clip, App, Res};
 use parking_lot::Mutex;
 use recorder::edit::{export, Edit, Overlay, Segment, Sound, Zoom};
@@ -25,6 +26,15 @@ impl Exporting {
 /// Sound files the user chose. The interface can't read any others.
 #[derive(Default)]
 pub struct Picked(Mutex<HashSet<PathBuf>>);
+
+impl App {
+    pub fn picks(&self, files: Vec<PathBuf>) {
+        self.picked.0.lock().extend(files);
+    }
+    pub fn has_picked(&self, file: &std::path::Path) -> bool {
+        self.picked.0.lock().contains(file)
+    }
+}
 
 fn pcm(input: &std::path::Path, stream: usize) -> Res<Vec<u8>> {
     const NO_WINDOW: u32 = 0x0800_0000;
@@ -69,13 +79,13 @@ pub fn sound_audio(st: State<App>, file: PathBuf) -> Res<Response> {
 /// One sound track as 16-bit stereo at 32 kHz: plenty for a preview, and a third less memory.
 #[tauri::command(async)]
 pub fn track_audio(st: State<App>, file: PathBuf, stream: usize) -> Res<Response> {
-    Ok(Response::new(pcm(&own_clip(&st, &file)?, stream)?))
+    Ok(Response::new(pcm(&video(&st, &file)?, stream)?))
 }
 
 /// The same, with background noise removed, at 48 kHz.
 #[tauri::command(async)]
 pub fn clean_audio(st: State<App>, file: PathBuf, stream: usize) -> Res<Response> {
-    let pcm = recorder::denoise::clean_track(&own_clip(&st, &file)?, stream, 100, &AtomicBool::new(false)).map_err(|e| format!("Couldn't clean up the microphone: {e:#}"))?;
+    let pcm = recorder::denoise::clean_track(&video(&st, &file)?, stream, 100, &AtomicBool::new(false)).map_err(|e| format!("Couldn't clean up the microphone: {e:#}"))?;
     Ok(Response::new(pcm.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect::<Vec<u8>>()))
 }
 
@@ -112,7 +122,7 @@ enum Progress {
     Cancelled,
 }
 
-fn decode(s: &str) -> Option<Vec<u8>> {
+pub fn decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let (mut acc, mut bits) = (0u32, 0);
     for b in s.bytes().take_while(|b| *b != b'=') {
@@ -176,7 +186,7 @@ pub fn export_edit(app: AppHandle, st: State<App>, edit: Request) -> Res<()> {
 
 /// Checks what the interface asked for and writes its text pictures to `tmp`.
 pub fn prepare(st: &App, r: Request, tmp: &std::path::Path) -> Res<Edit> {
-    let segments = r.segments.into_iter().map(|s| Ok(Segment { file: own_clip(st, &s.file)?, ..s })).collect::<Res<Vec<_>>>()?;
+    let segments = r.segments.into_iter().map(|s| Ok(Segment { file: video(st, &s.file)?, ..s })).collect::<Res<Vec<_>>>()?;
     let sounds = r.sounds.into_iter().map(|s| Ok(Sound { file: picked(st, &s.file)?, ..s })).collect::<Res<Vec<_>>>()?;
     fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     let mut overlays = vec![];
@@ -229,7 +239,7 @@ pub fn filmstrip(st: State<App>, file: PathBuf, seconds: f64, count: u32) -> Res
     let filter = format!("fps={count}/{:.3}:round=up,scale=-2:56,format=yuvj420p,tpad=stop={count}:stop_mode=clone,tile={count}x1", seconds.max(0.1));
     let out = std::process::Command::new(tool("ffmpeg"))
         .args(["-v", "error", "-nostdin", "-skip_frame", "nokey", "-i"])
-        .arg(own_clip(&st, &file)?)
+        .arg(video(&st, &file)?)
         .args(["-an", "-vf", &filter, "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "5", "-f", "image2pipe", "-"])
         .creation_flags(NO_WINDOW)
         .output()
