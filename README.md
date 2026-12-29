@@ -38,7 +38,7 @@ GPU test (self-contained exe, needs `tools\ffmpeg.exe` next to it):
 $env:RUSTFLAGS = "-C target-feature=+crt-static"; cargo build --release -p gputest --target-dir "$env:USERPROFILE\.cargo-target\hindsight-test"
 ```
 
-Unit tests: `cargo test -p recorder`
+Unit tests: `cargo test -p recorder`, with the full path of `tools` in `HINDSIGHT_TOOLS`
 
 ## Release a new version
 

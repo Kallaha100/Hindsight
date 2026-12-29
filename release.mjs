@@ -12,6 +12,7 @@ const target = path.join(home, '.cargo-target', 'hindsight'), key = path.join(ho
 const env = {
   ...process.env, CARGO_TARGET_DIR: target, PATH: path.join(home, '.cargo', 'bin') + path.delimiter + process.env.PATH,
   RUSTFLAGS: `--remap-path-prefix=${home}=~`, // keeps this PC's folder names out of the program
+  HINDSIGHT_TOOLS: path.join(root, 'tools'), // for the tests that make real clips
   TAURI_SIGNING_PRIVATE_KEY: key, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: '',
 }
 const run = (cmd, args, cwd = root) => execFileSync(cmd, args, { cwd, env, stdio: 'inherit' })
