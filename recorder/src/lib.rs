@@ -1,5 +1,6 @@
 //! Background recorder. Runs in its own process and talks JSON lines over stdin/stdout.
 pub mod audio;
+pub mod combine;
 pub mod compile;
 pub mod config;
 pub mod denoise;
@@ -50,7 +51,12 @@ pub struct Level {
 pub enum Event {
     Status { state: String, detail: String, buffered: f32, buffer_mb: f32, dropped: u64, encoder: String, hotkey_error: Option<String>, tracks: Vec<Level> },
     Saving,
-    Saved { clip: save::Clip },
+    Saved {
+        clip: save::Clip,
+        /// It was added to the clip before it.
+        #[serde(default)]
+        joined: bool,
+    },
     Error { message: String },
 }
 
@@ -70,9 +76,30 @@ pub struct Shared {
     state: Mutex<(String, String)>,
     label: Mutex<Option<String>>,
     saving: AtomicBool,
+    /// The newest clip, for as long as another one could overlap it.
+    last: Mutex<Option<save::Last>>,
 }
 
 impl Shared {
+    fn new(config: Config, has_parent: bool) -> Self {
+        Self {
+            config: Mutex::new(config),
+            video: Default::default(),
+            audio: Default::default(),
+            quit: false.into(),
+            paused: false.into(),
+            video_restart: false.into(),
+            dropped: 0.into(),
+            encoder: Default::default(),
+            current_game: Default::default(),
+            hotkey_error: Default::default(),
+            has_parent,
+            state: Mutex::new(("starting".into(), String::new())),
+            label: Default::default(),
+            saving: false.into(),
+            last: Default::default(),
+        }
+    }
     pub fn set_state(&self, state: &str, detail: &str) {
         let mut s = self.state.lock();
         if s.0 != state || s.1 != detail {
@@ -176,14 +203,14 @@ fn save_async(sh: &Arc<Shared>) {
             (c.popup, c.sound)
         };
         match r {
-            Ok(clip) => {
+            Ok((clip, joined)) => {
                 if sound {
                     ui::chime();
                 }
                 if popup {
-                    ui::toast("Clip saved", &format!("{} · {:.0} seconds", clip.title, clip.seconds));
+                    ui::toast(if joined { "Added to your last clip" } else { "Clip saved" }, &format!("{} · {:.0} seconds", clip.title, clip.seconds));
                 }
-                emit(&Event::Saved { clip });
+                emit(&Event::Saved { clip, joined });
             }
             Err(e) => {
                 sh.log(&format!("save: {e:#}"));
@@ -228,22 +255,7 @@ pub fn run_process(config: Config, has_parent: bool) {
             return;
         }
     }
-    let sh = Arc::new(Shared {
-        config: Mutex::new(config.sanitized()),
-        video: Default::default(),
-        audio: Default::default(),
-        quit: false.into(),
-        paused: false.into(),
-        video_restart: false.into(),
-        dropped: 0.into(),
-        encoder: Default::default(),
-        current_game: Default::default(),
-        hotkey_error: Default::default(),
-        has_parent,
-        state: Mutex::new(("starting".into(), String::new())),
-        label: Default::default(),
-        saving: false.into(),
-    });
+    let sh = Arc::new(Shared::new(config.sanitized(), has_parent));
     let threads = [
         worker(&sh, "video", |s| {
             let _com = Com::init();
@@ -260,6 +272,7 @@ pub fn run_process(config: Config, has_parent: bool) {
     std::thread::spawn(move || {
         while !s.quit.load(Relaxed) {
             emit(&s.status());
+            save::forget_old(&s);
             s.nap(200);
         }
     });
@@ -302,4 +315,5 @@ pub fn run_process(config: Config, has_parent: bool) {
     while (sh.saving.load(Relaxed) || threads.iter().any(|t| !t.is_finished())) && std::time::Instant::now() < give_up {
         std::thread::sleep(Duration::from_millis(50));
     }
+    sh.last.lock().take(); // removes its working files
 }

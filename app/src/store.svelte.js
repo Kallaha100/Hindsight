@@ -31,9 +31,15 @@ export async function refresh() {
   Object.assign(s, { config: i.config, monitors: i.monitors, mics: i.mics, paused: i.paused, autostart: i.autostart })
 }
 export async function loadBoard() { s.board = await call('soundboard_info') }
-export async function loadClips() { s.clips = await call('clips') }
+// A combined clip keeps its file name, so its pictures and video need a new address to be read again.
+const versions = new Map()
+export async function loadClips() {
+  const l = await call('clips')
+  for (const c of l) for (const f of [c.file, c.thumb]) if (f) versions.set(f, Date.parse(c.created))
+  s.clips = l
+}
 
-export const src = (p) => convertFileSrc(p)
+export const src = (p) => convertFileSrc(p) + (versions.has(p) ? '?v=' + versions.get(p) : '')
 export const isActive = (id) => history.get(id)?.points.some((p) => p[1] > 0.0002)
 export const time = (sec) => `${Math.floor(Math.round(sec) / 60)}:${String(Math.round(sec) % 60).padStart(2, '0')}`
 
@@ -54,8 +60,11 @@ function onEvent(e) {
   } else if (e.event === 'saving') s.saving = true
   else if (e.event === 'saved') {
     s.saving = false; s.last = e.clip
-    loadClips()
-    note('Clip saved')
+    loadClips().then(() => {
+      // It just got longer while it was open.
+      if (e.joined && s.editing?.file === e.clip.file) s.editing = s.clips.find((c) => c.file === e.clip.file) ?? s.editing
+    }).catch(() => {})
+    note(e.joined ? 'Added to your last clip' : 'Clip saved')
   } else if (e.event === 'error') { s.saving = false; note(e.message, true) }
 }
 

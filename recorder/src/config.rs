@@ -71,6 +71,8 @@ pub struct Config {
     pub games: Vec<String>,
     /// Largest shared copy, in MB of a million bytes. That is the strict way, so it fits however an app counts.
     pub share_mb: u32,
+    /// Add a clip to the one before it when they overlap.
+    pub combine: bool,
     pub popup: bool,
     pub sound: bool,
     pub setup_done: bool,
@@ -101,6 +103,7 @@ impl Default for Config {
             excluded_apps: vec![],
             games: vec![],
             share_mb: 19, // Discord allows 20 without Nitro
+            combine: true,
             popup: true,
             sound: true,
             setup_done: false,

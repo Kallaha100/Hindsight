@@ -121,17 +121,30 @@ impl AudioRing {
 /// Lay chunks out on a continuous timeline. Small timing jitter is ignored so
 /// there are no clicks; real gaps become silence. Sources are mixed together.
 pub fn render(chunks: &[(i64, u32, Vec<i16>)], start: i64, len: i64) -> Vec<f32> {
-    let frames = (len * RATE / SEC).max(0) as usize;
+    render_part(chunks, start, 0, len * RATE / SEC, &mut Places::new())
+}
+
+/// Where each chunk was put: (source, time) to samples after the start.
+pub type Places = BTreeMap<(u32, i64), i64>;
+
+/// The samples `from..to` of a timeline that begins at `start`. Chunks in `places` go exactly where they went
+/// before, so a recording rendered in two parts is the same as one rendered at once.
+/// Afterwards `places` holds these chunks.
+pub fn render_part(chunks: &[(i64, u32, Vec<i16>)], start: i64, from: i64, to: i64, places: &mut Places) -> Vec<f32> {
+    let frames = (to - from).max(0) as usize;
     let mut out = vec![0f32; frames * 2];
     let mut next: BTreeMap<u32, i64> = BTreeMap::new();
+    let before = std::mem::take(places);
     for (time, source, data) in chunks {
         let ideal = (time - start) * RATE / SEC;
-        let pos = match next.get(source) {
-            Some(&n) if (n - ideal).abs() < RATE / 25 => n,
+        let pos = match (before.get(&(*source, *time)), next.get(source)) {
+            (Some(&p), _) => p,
+            (_, Some(&n)) if (n - ideal).abs() < RATE / 25 => n,
             _ => ideal,
         };
+        places.insert((*source, *time), pos);
         for (i, f) in data.chunks_exact(2).enumerate() {
-            let at = pos + i as i64;
+            let at = pos - from + i as i64;
             if at >= 0 && (at as usize) < frames {
                 out[at as usize * 2] += f[0] as f32 / 32768.0;
                 out[at as usize * 2 + 1] += f[1] as f32 / 32768.0;

@@ -15,6 +15,8 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
 use supervisor::Supervisor;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -32,11 +34,13 @@ struct App {
     updates: update::Updates,
     soundboard: soundboard::Soundboard,
     comp: compile::Compiling,
+    /// Older clips are being combined. Set to stop it.
+    combining: Mutex<Option<Arc<AtomicBool>>>,
 }
 impl App {
     /// A clip or compilation is being worked on right now.
     fn is_busy(&self) -> bool {
-        self.exporting.active() || self.share.active() || self.comp.active()
+        self.exporting.active() || self.share.active() || self.comp.active() || self.combining.lock().is_some()
     }
 }
 type Res<T> = Result<T, String>;
@@ -245,6 +249,56 @@ fn delete_clips(st: State<App>, files: Vec<PathBuf>) -> Res<usize> {
     }
 }
 
+#[derive(Serialize)]
+struct Combined {
+    /// How many longer clips there are now, and from how many.
+    made: usize,
+    from: usize,
+    editing: usize,
+    unsure: usize,
+    /// Originals that couldn't be moved to the Recycle Bin.
+    left: usize,
+}
+
+/// Makes one clip of each group of saved clips that overlap. The originals go to the Recycle Bin.
+#[tauri::command(async)]
+fn combine_clips(app: AppHandle, st: State<App>) -> Res<Option<Combined>> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut g = st.combining.lock();
+        if g.is_some() {
+            return Err("Clips are already being combined".into());
+        }
+        *g = Some(cancel.clone());
+    }
+    let dir = st.config.lock().clips_dir.clone();
+    let all = all_clips(&st);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        recorder::combine::run(&dir, &all, &cancel, &|v| {
+            let _ = app.emit("combining", v);
+        })
+    }));
+    let out = match r {
+        Ok(Ok(r)) => {
+            let from: Vec<&PathBuf> = r.made.iter().flat_map(|m| &m.1).collect();
+            let left = from.iter().filter(|f| delete(&st, f).is_err()).count();
+            Ok(Some(Combined { made: r.made.len(), from: from.len(), editing: r.editing, unsure: r.unsure, left }))
+        }
+        Ok(Err(_)) if cancel.load(Relaxed) => Ok(None),
+        Ok(Err(e)) => Err(format!("Couldn't combine the clips: {e:#}")),
+        Err(_) => Err("Couldn't combine the clips".into()),
+    };
+    *st.combining.lock() = None;
+    out
+}
+
+#[tauri::command]
+fn cancel_combine(st: State<App>) {
+    if let Some(c) = st.combining.lock().as_ref() {
+        c.store(true, Relaxed);
+    }
+}
+
 fn delete(st: &App, file: &Path) -> Res<()> {
     let p = own_clip(st, file)?;
     app_share_release(st, &p);
@@ -328,7 +382,7 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![info, set_config, begin, save_clip, set_paused, set_autostart, clips, delete_clips, reveal, pick_folder, pick_game, share::share, share::share_info, share::set_share_limit, share::share_edit, share::share_again, share::share_drag, share::share_copy, edit::track_audio, edit::clean_audio, edit::load_edit, edit::store_edit, edit::filmstrip, edit::pick_sound, edit::sound_audio, edit::export_edit, edit::cancel_export, update::update_status, update::check_update, update::install_update, soundboard::soundboard_info, soundboard::soundboard_on, soundboard::soundboard_add, soundboard::soundboard_remove, soundboard::soundboard_play, soundboard::soundboard_stop, soundboard::install_cable, soundboard::open_page, compile::comp_load, compile::comp_store, compile::comp_pick, compile::comp_import, compile::comp_render, compile::comp_save_to, compile::comp_pictures, compile::comp_size, compile::comp_save, compile::comp_show, compile::comp_cancel, compile::comp_listen, compile::speech_info, compile::speech_get, compile::speech_remove])
+        .invoke_handler(tauri::generate_handler![info, set_config, begin, save_clip, set_paused, set_autostart, clips, delete_clips, combine_clips, cancel_combine, reveal, pick_folder, pick_game, share::share, share::share_info, share::set_share_limit, share::share_edit, share::share_again, share::share_drag, share::share_copy, edit::track_audio, edit::clean_audio, edit::load_edit, edit::store_edit, edit::filmstrip, edit::pick_sound, edit::sound_audio, edit::export_edit, edit::cancel_export, update::update_status, update::check_update, update::install_update, soundboard::soundboard_info, soundboard::soundboard_on, soundboard::soundboard_add, soundboard::soundboard_remove, soundboard::soundboard_play, soundboard::soundboard_stop, soundboard::install_cable, soundboard::open_page, compile::comp_load, compile::comp_store, compile::comp_pick, compile::comp_import, compile::comp_render, compile::comp_save_to, compile::comp_pictures, compile::comp_size, compile::comp_save, compile::comp_show, compile::comp_cancel, compile::comp_listen, compile::speech_info, compile::speech_get, compile::speech_remove])
         .setup(move |app| {
             let h = app.handle().clone();
             let config = load(&config_path(&h));
@@ -339,7 +393,7 @@ fn main() {
             if ready {
                 sup.start(config.clone());
             }
-            app.manage(App { config: Mutex::new(config.clone()), soundboard: Default::default(), paused: Mutex::new(false), sup, share: Default::default(), exporting: Default::default(), picked: Default::default(), updates: Default::default(), comp: Default::default() });
+            app.manage(App { config: Mutex::new(config.clone()), soundboard: Default::default(), paused: Mutex::new(false), sup, share: Default::default(), exporting: Default::default(), picked: Default::default(), updates: Default::default(), comp: Default::default(), combining: Default::default() });
             update::start(h.clone());
             soundboard::apply(&h, &config);
             fix_autostart(&h);

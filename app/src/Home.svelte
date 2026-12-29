@@ -1,4 +1,6 @@
 <script>
+  import { listen } from '@tauri-apps/api/event'
+  import { onMount } from 'svelte'
   import { s, call, src, time, loadClips, note } from './store.svelte.js'
   import Lanes from './Lanes.svelte'
   import Icon from './Icon.svelte'
@@ -32,8 +34,22 @@
     working = false; ask.close(); await loadClips()
     picked = picked.filter((f) => s.clips.some((c) => c.file === f))
   }
+  // ---- combining older clips ----
+  let merge = $state(), merging = $state(null) // how far it is, while it runs
+  onMount(() => { const un = listen('combining', (e) => { if (merging !== null) merging = e.payload }); return () => un.then((f) => f()) })
+  async function combine() {
+    merging = 0
+    try {
+      const r = await call('combine_clips')
+      if (r) {
+        const also = [r.editing && `${clips(r.editing)} you're editing ${r.editing === 1 ? 'was' : 'were'} left alone.`, r.unsure && `${r.unsure === 1 ? 'One pair' : `${r.unsure} pairs`} may overlap, but the picture and sound couldn't prove it.`, r.left && `${clips(r.left)} couldn't be moved to the Recycle Bin.`].filter(Boolean)
+        note([r.made ? `${r.from} clips became ${r.made}.` : 'No clips were combined.', ...also].join(' '), also.length > 0)
+      }
+    } catch {}
+    merging = null; merge?.close(); await loadClips()
+  }
   function keys(e) {
-    if (ask?.open || /^(INPUT|SELECT)$/.test(e.target.tagName)) return
+    if (ask?.open || merge?.open || /^(INPUT|SELECT)$/.test(e.target.tagName)) return
     if (e.key === 'Escape' && mode) mode = null
     else if (e.key === 'Delete' && mode) confirm(chosen)
     else if (e.ctrlKey && e.key.toLowerCase() === 'a' && s.clips.length) { mode ??= 'select'; picked = list.map((c) => c.file) }
@@ -65,6 +81,7 @@
   </div>
 {:else}
   <div class="head"><h2>Your clips</h2><span class="grow soft">{s.clips.length ? `${clips(s.clips.length)}, ${size(s.clips)}` : ''}</span>
+    {#if s.clips.length > 1}<button class="plain" onclick={() => merge.showModal()} title="Make one clip of clips that overlap"><Icon name="comp" />Combine</button>{/if}
     {#if s.clips.length}<button class="plain" onclick={() => enter('cleanup')} title="Find clips you never edited"><Icon name="sparkle" />Clean up</button><button class="plain" onclick={() => enter('select')}><Icon name="select" />Select</button>{/if}
     <button class="plain" onclick={() => call('reveal', { file: null })}><Icon name="folder" />Open folder</button></div>
 {/if}
@@ -94,7 +111,15 @@
   <div><button disabled={working} onclick={() => ask.close()}>Keep</button><button class="main" disabled={working} onclick={remove}><Icon name="trash" />{working ? 'Deleting' : 'Delete'}</button></div>
 </dialog>
 
+<dialog class="ask" bind:this={merge} oncancel={(e) => merging !== null && e.preventDefault()}>
+  <h2>Combine clips that overlap?</h2>
+  <p class="soft">Looks through your saved clips and makes one longer clip wherever one continues another, without repeats. The clips it was made from go to the Recycle Bin. Clips you've started editing are left alone.</p>
+  {#if merging !== null}<progress value={merging}></progress>{/if}
+  <div><button onclick={() => (merging === null ? merge.close() : call('cancel_combine'))}>Cancel</button><button class="main" disabled={merging !== null} onclick={combine}><Icon name="comp" />{merging === null ? 'Combine' : 'Combining'}</button></div>
+</dialog>
+
 <style>
+  progress { width: 100%; margin: -6px 0 18px; accent-color: var(--hot); }
   .cell { position: relative; min-width: 0; display: grid; }
   .mark, .bin { position: absolute; top: 8px; opacity: 0; background: #17181cd0; border-color: transparent; }
   .mark { left: 8px; width: 26px; height: 26px; padding: 0; border-radius: 7px; border: 2px solid var(--text); } .bin { right: 8px; width: 34px; height: 34px; }

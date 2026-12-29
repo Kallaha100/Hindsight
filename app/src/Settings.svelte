@@ -57,6 +57,7 @@
     <div class="row"><span>Hotkey</span><Hotkey /></div>
     <div class="row"><span>Clips folder<small class="path">{s.config.clips_dir}</small></span><button onclick={folder}><Icon name="folder" size={16} />Change</button></div>
     <div class="row"><span>Largest shared clip<small>Shared copies are shrunk to fit under this. Your own clip keeps its full quality.</small></span><Limit value={s.config.share_mb} change={(share_mb) => update({ share_mb })} /></div>
+    <label class="row"><span>Combine clips that overlap<small>If you save again while your last clip is still in the buffer, it grows into one longer clip without repeats, up to 10 minutes. A clip you've started editing stays as it is.</small></span><input type="checkbox" class="switch" checked={s.config.combine} onchange={(e) => update({ combine: e.target.checked })} /></label>
     <label class="row"><span>Show a popup when a clip is saved</span><input type="checkbox" class="switch" checked={s.config.popup} onchange={(e) => update({ popup: e.target.checked })} /></label>
     <label class="row"><span>Play a sound when a clip is saved</span><input type="checkbox" class="switch" checked={s.config.sound} onchange={(e) => update({ sound: e.target.checked })} /></label>
     <label class="row"><span>Start with Windows</span><input type="checkbox" class="switch" checked={s.autostart} onchange={autostart} /></label>

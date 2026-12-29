@@ -30,6 +30,16 @@ fn main() {
         eprintln!("{:.1}s", t.elapsed().as_secs_f32());
         return;
     }
+    if arg.as_deref() == Some("--combine") {
+        // `recorder --combine clips-folder`: join overlapping clips. The originals stay.
+        let dir = std::path::PathBuf::from(std::env::args().nth(2).expect("folder"));
+        let mut clips: Vec<recorder::save::Clip> = std::fs::read_dir(recorder::save::meta_dir(&dir)).expect("clips").flatten().filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()).collect();
+        clips.iter_mut().for_each(|c| c.file = dir.join(c.file.file_name().expect("name")));
+        clips.retain(|c| c.file.exists());
+        let t = std::time::Instant::now();
+        println!("{:#?} in {:.1}s", recorder::combine::run(&dir, &clips, &false.into(), &|_| {}), t.elapsed().as_secs_f32());
+        return;
+    }
     let cfg = arg.and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     recorder::run_process(cfg, false);
 }

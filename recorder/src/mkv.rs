@@ -54,6 +54,12 @@ fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 
 /// `packets`: (time in 100 ns from the clip start, keyframe, Annex B data).
 pub fn write(w: &mut impl Write, dims: (u32, u32), fps: u32, header: &[u8], packets: &[(i64, bool, &[u8])]) -> Result<()> {
+    start(w, dims, fps, header, packets)?;
+    append(w, packets).map(|_| ())
+}
+
+/// Everything that comes before the pictures.
+pub fn start(w: &mut impl Write, dims: (u32, u32), fps: u32, header: &[u8], packets: &[(i64, bool, &[u8])]) -> Result<()> {
     let first = packets.first().map(|p| p.2).unwrap_or_default();
     let head = nals(header);
     let all: Vec<&[u8]> = nals(first).into_iter().chain(head).collect();
@@ -76,8 +82,13 @@ pub fn write(w: &mut impl Write, dims: (u32, u32), fps: u32, header: &[u8], pack
         el(&[0xe0], &video),
     ]
     .concat();
-    w.write_all(&el(&[0x16, 0x54, 0xae, 0x6b], &el(&[0xae], &track)))?;
+    w.write_all(&el(&[0x16, 0x54, 0xae, 0x6b], &el(&[0xae], &track)))
+}
 
+/// Adds pictures. Returns the time of each keyframe and how many bytes after the start of this call it begins.
+/// The file can be cut there and continued with another call.
+pub fn append(w: &mut impl Write, packets: &[(i64, bool, &[u8])]) -> Result<Vec<(i64, u64)>> {
+    let (mut keys, mut at) = (vec![], 0);
     let mut i = 0;
     while i < packets.len() {
         let base = packets[i].0 / 1000;
@@ -95,9 +106,14 @@ pub fn write(w: &mut impl Write, dims: (u32, u32), fps: u32, header: &[u8], pack
             body.extend(el(&[0xa3], &b));
             i += 1;
         }
-        w.write_all(&el(&[0x1f, 0x43, 0xb6, 0x75], &body))?;
+        let cluster = el(&[0x1f, 0x43, 0xb6, 0x75], &body);
+        if packets[begin].1 {
+            keys.push((packets[begin].0, at));
+        }
+        at += cluster.len() as u64;
+        w.write_all(&cluster)?;
     }
-    Ok(())
+    Ok(keys)
 }
 
 #[cfg(test)]

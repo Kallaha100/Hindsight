@@ -11,6 +11,10 @@ Keeps the last moments of your screen in memory and saves them as a clip when yo
 - `gputest/`: stand-alone graphics card test to send to someone else
 - `tools/`: FFmpeg (LGPL build), used only when a clip is saved or shared
 
+A clip that overlaps the one before it is added to it (`Last` in `recorder/src/save.rs`). Both are cut from the same encoded recording, so the clip before is cut at the keyframe where the new one begins and continued from there, without encoding the picture again. Its working files stay in `.hindsight/tmp-*` until the buffer no longer reaches back to it. A clip that is part of an unfinished edit or the compilation, or in use, is left alone and the new one is saved separately.
+
+*Combine* on the Clips page does the same for clips saved earlier (`recorder/src/combine.rs`). Those have no exact times, so it looks for the place where the encoded pictures of one clip continue in the next. A still picture fits in many places, so then the sound has to decide. Without proof nothing is joined.
+
 Sharing makes a copy under the chosen limit (19 MB unless changed) in `Clips/.hindsight/shared` (removed after a day) and opens a small window to drag it from. The original is never changed.
 
 The editor (`app/src/Editor.svelte`, `app/src/player.js`) describes an edit as a list of parts, volumes, a crop and texts. `recorder/src/edit.rs` turns that into a new clip.

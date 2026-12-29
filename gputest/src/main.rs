@@ -136,7 +136,7 @@ fn record(dir: &Path, fps: u32, log: &Path) -> Result<Live> {
                         asked = Some(());
                     }
                 }
-                Ok(Event::Saved { clip }) => return Ok(Live { clip, encoder, dropped, cpu }),
+                Ok(Event::Saved { clip, .. }) => return Ok(Live { clip, encoder, dropped, cpu }),
                 Ok(Event::Error { message }) => bail!("{message}"),
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the recorder stopped. Last state: {last}"),
                 _ => {}

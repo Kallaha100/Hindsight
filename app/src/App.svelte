@@ -23,7 +23,7 @@
   {:else if c.editing}
     {#key c.editing.id}<Editor clip={c.editing.clip} nested={{ edit: c.editing.edit, title: c.editing.title, done: complete, leave: () => (c.editing = null) }} />{/key}
   {:else if s.editing}
-    {#key s.editing.file}<Editor clip={s.editing} />{/key}
+    {#key s.editing.file + s.editing.created}<Editor clip={s.editing} />{/key}
   {:else}
     <div class="shell">
       <header>
