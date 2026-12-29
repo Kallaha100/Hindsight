@@ -23,6 +23,8 @@ The editor (`app/src/Editor.svelte`, `app/src/player.js`) describes an edit as a
 
 Unfinished edits are kept as `.hindsight/<clip>.edit`. Sharing an edit renders it to `.hindsight/shared/edits` and never adds a clip.
 
+*Report a problem* in Settings (`app/src-tauri/src/report.rs`) makes a text file for the person to send themselves; nothing is uploaded. It holds facts about the PC (`recorder/src/system.rs`) and the end of two logs, `app.log` and `recorder.log`. `Cleaner` takes names, folders and titles out of the log lines. When you add a log line or an error text, keep titles and file names out of it, or check that `Cleaner` catches them.
+
 ## Build
 
 ```powershell
@@ -60,6 +62,8 @@ Sound edits (`app/src/sound.js`, `curve` in `recorder/src/edit.rs`) are kept per
 The soundboard is a beta feature, switched on in Settings (`recorder/src/soundboard.rs`). It mixes the microphone with sounds and plays both into a virtual cable, whose other end other programs use as a microphone. It runs in the app and not in the recorder, so a recorder restart never cuts the voice. It works with VB-CABLE by VB-Audio (donationware, www.vb-cable.com, downloaded from VB-Audio only when needed and checked against a fixed SHA-256) or the microphone Steam installs. Check it with real devices: `cargo test -p recorder --lib -- --ignored real_devices --nocapture`.
 
 The compilation maker is a beta feature too (`app/src/comp.svelte.js`, `app/src/Compilation.svelte`, `recorder/src/compile.rs`). It is kept in `.hindsight/compilation`. A video that was edited in it is rendered to a file there, so the timeline only plays ordinary files. Saving encodes each video on its own at the final size, with its texts and subtitles, and joins them without encoding again. Texts and subtitles are kept in seconds of the video they belong to, so they follow it. `app/src/subs.js` draws subtitles for both the preview and the saved video.
+
+The editor makes subtitles too while beta features are on. It keeps them in seconds of the clip they were heard in, and `app/src/place.js` works out where they are in the edited video, so they stay on their words through every cut. Adding such a clip to a compilation hands its subtitles over.
 
 Subtitles (`recorder/src/speech.rs`) cut the silence out of the microphone, the Discord track or the sound of an outside video, send everything that is left through Whisper once at idle priority, and put every word back where it was said. The downloads are pinned by SHA-256 in `app/src-tauri/src/compile.rs`. Real tests: `cargo test -p recorder -- --include-ignored compile speech`, with Whisper's folder in `HINDSIGHT_SPEECH` and a recording in `HINDSIGHT_SPEECH_WAV` for the speech part.
 

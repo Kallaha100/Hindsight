@@ -2,7 +2,8 @@
 use crate::compile::video;
 use crate::{all_clips, own_clip, App, Res};
 use parking_lot::Mutex;
-use recorder::edit::{export, Edit, Overlay, Segment, Sound, Zoom};
+use recorder::compile::Picture;
+use recorder::edit::{export, Edit, Overlay, Segment, Sound, Subtitles, Zoom};
 use recorder::save::{meta_dir, tool};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -99,9 +100,28 @@ pub struct Text {
     fade_out: f64,
 }
 
+/// Subtitles, drawn as wide as the finished video.
+#[derive(Deserialize)]
+pub struct Strips {
+    /// Base64 PNGs, all the same size. `blank` and `shows` say which one by its number.
+    pngs: Vec<String>,
+    blank: usize,
+    /// How far down they go.
+    top: u32,
+    shows: Vec<Show>,
+}
+
+#[derive(Deserialize)]
+struct Show {
+    png: usize,
+    start: f64,
+    end: f64,
+}
+
 #[derive(Deserialize)]
 pub struct Request {
     title: String,
+    subtitles: Option<Strips>,
     segments: Vec<Segment>,
     volumes: BTreeMap<String, f64>,
     crop_x: Option<f64>,
@@ -195,7 +215,15 @@ pub fn prepare(st: &App, r: Request, tmp: &std::path::Path) -> Res<Edit> {
         fs::write(&png, decode(&t.png).ok_or("Couldn't read the text")?).map_err(|e| e.to_string())?;
         overlays.push(Overlay { png, start: t.start, end: t.end, fade_in: t.fade_in, fade_out: t.fade_out });
     }
-    Ok(Edit { title: r.title, segments, volumes: r.volumes, crop_x: r.crop_x, crop_shape: r.crop_shape, overlays, zooms: r.zooms, sounds, clean_mic: r.clean_mic, clean_percent: r.clean_percent })
+    let subtitles = r.subtitles.map(|s| {
+        let name = |n: usize| tmp.join(format!("s{n}.png"));
+        for (n, p) in s.pngs.iter().enumerate() {
+            fs::write(name(n), decode(p).ok_or("Couldn't read a subtitle")?).map_err(|e| e.to_string())?;
+        }
+        Ok::<_, String>(Subtitles { pictures: s.shows.iter().map(|q| Picture { png: name(q.png), start: q.start, end: q.end }).collect(), blank: name(s.blank), top: s.top })
+    });
+    let subtitles = subtitles.transpose()?;
+    Ok(Edit { subtitles, title: r.title, segments, volumes: r.volumes, crop_x: r.crop_x, crop_shape: r.crop_shape, overlays, zooms: r.zooms, sounds, clean_mic: r.clean_mic, clean_percent: r.clean_percent })
 }
 
 /// Where the unfinished edit of a clip is remembered.

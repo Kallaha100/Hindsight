@@ -137,13 +137,17 @@ pub fn auto_bitrate(w: u32, h: u32, fps: u32) -> u32 {
     (bits as u32).clamp(4_000_000, 60_000_000)
 }
 
+/// Windows leaves one full picture in graphics memory each time a capture starts, until the program ends.
+/// So after this many the recorder ends, and the app starts a fresh one.
+const CAPTURES: u32 = 20;
+
 pub fn run(sh: Arc<Shared>) {
     // Ask Windows to schedule this short, regular work on time even when a game keeps every core busy.
     unsafe {
         let mut task = 0;
         let _ = AvSetMmThreadCharacteristicsW(windows::core::w!("Capture"), &mut task);
     }
-    let mut failures = 0u32;
+    let (mut failures, mut captures) = (0u32, 0u32);
     let mut follow = Follow::default();
     while !sh.quit.load(Relaxed) {
         let cfg = sh.config.lock().clone();
@@ -174,6 +178,13 @@ pub fn run(sh: Arc<Shared>) {
                 }
             },
         };
+        // A new recording empties the buffer anyway, so nothing is lost by doing it here.
+        if captures >= CAPTURES && sh.has_parent && !sh.saving.load(Relaxed) {
+            sh.log("starting fresh to free graphics memory");
+            sh.last.lock().take(); // removes its working files
+            std::process::exit(0);
+        }
+        captures += 1;
         let started = now();
         let r = session(&sh, &cfg, target, &label, &mut follow);
         *sh.current_game.lock() = None;
@@ -327,11 +338,23 @@ unsafe fn fills(game: HWND, mon: HMONITOR) -> bool {
     r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
 }
 
-struct CaptureGuard(Direct3D11CaptureFramePool, GraphicsCaptureSession);
+/// Ends a capture and hands back its pictures. Windows keeps every picture that isn't closed in graphics memory.
+struct CaptureGuard {
+    item: GraphicsCaptureItem,
+    closed: i64,
+    frames: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    device: IDirect3DDevice,
+}
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
-        let _ = self.1.Close();
-        let _ = self.0.Close();
+        let _ = self.item.RemoveClosed(self.closed);
+        let _ = self.session.Close();
+        while let Ok(f) = self.frames.TryGetNextFrame() {
+            let _ = f.Close();
+        }
+        let _ = self.frames.Close();
+        let _ = self.device.Close();
     }
 }
 
@@ -367,7 +390,7 @@ fn session(sh: &Arc<Shared>, cfg: &Config, target: Target, label: &str, follow: 
         };
         let closed = Arc::new(AtomicBool::new(false));
         let c2 = closed.clone();
-        item.Closed(&TypedEventHandler::new(move |_, _| {
+        let token = item.Closed(&TypedEventHandler::new(move |_, _| {
             c2.store(true, Relaxed);
             Ok(())
         }))?;
@@ -387,7 +410,7 @@ fn session(sh: &Arc<Shared>, cfg: &Config, target: Target, label: &str, follow: 
 
         let frames = Direct3D11CaptureFramePool::CreateFreeThreaded(&rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
         let cap = frames.CreateCaptureSession(&item)?;
-        let guard = CaptureGuard(frames.clone(), cap.clone());
+        let guard = CaptureGuard { item: item.clone(), closed: token, frames: frames.clone(), session: cap.clone(), device: rt.clone() };
         // Newer Windows only; older versions simply show a border or deliver more frames.
         let _ = cap.SetIsBorderRequired(false);
         let _ = cap.SetIsCursorCaptureEnabled(true);
@@ -425,14 +448,16 @@ fn session(sh: &Arc<Shared>, cfg: &Config, target: Target, label: &str, follow: 
                 }
             }
             // Newest frame wins.
-            let mut newest = None;
+            let mut newest: Option<Direct3D11CaptureFrame> = None;
             while let Ok(f) = frames.TryGetNextFrame() {
-                newest = Some(f);
+                if let Some(old) = newest.replace(f) {
+                    let _ = old.Close();
+                }
             }
             if let Some(f) = newest {
                 let cs = f.ContentSize()?;
                 if (cs.Width, cs.Height) != (pool_size.Width, pool_size.Height) {
-                    drop(f);
+                    let _ = f.Close();
                     if cs.Width < 64 || cs.Height < 64 {
                         sh.nap(100);
                     } else if matches!(target, Target::Monitor(_)) {

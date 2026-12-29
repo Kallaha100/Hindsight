@@ -11,11 +11,13 @@
     const css = getComputedStyle(document.documentElement)
     const color = Object.fromEntries(Object.keys(order).map((k) => [k, css.getPropertyValue('--' + k)]))
     const line = css.getPropertyValue('--line')
-    let raf, last = 0
-    const draw = (t) => {
-      raf = requestAnimationFrame(draw)
-      if (t - last < 66 || document.hidden) return
-      last = t
+    let timer
+    // A timer, because asking for animation frames keeps the GPU drawing at the screen's full speed.
+    // Behind a game nobody is watching closely, so it moves once a second there.
+    const draw = () => {
+      clearTimeout(timer)
+      timer = setTimeout(draw, document.hasFocus() ? 66 : 1000)
+      if (document.hidden) return
       const now = Date.now(), span = seconds * 1000
       const list = [...history].filter(([id, h]) => h.kind === 'mic' || h.points.some((p) => p[0] > now - span && p[1] > 0.0002))
         .sort((a, b) => order[a[1].kind] - order[b[1].kind] || a[1].name.localeCompare(b[1].name))
@@ -37,8 +39,9 @@
         }
       })
     }
-    raf = requestAnimationFrame(draw)
-    return () => cancelAnimationFrame(raf)
+    timer = setTimeout(draw)
+    window.addEventListener('focus', draw)
+    return () => { clearTimeout(timer); window.removeEventListener('focus', draw) }
   })
 </script>
 

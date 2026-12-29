@@ -2,11 +2,10 @@
 use parking_lot::Mutex;
 use recorder::config::Config;
 use recorder::{Command, Event};
-use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -19,6 +18,9 @@ struct Inner {
     paused: AtomicBool,
     running: AtomicBool,
     stopping: AtomicBool,
+    /// The newest status and when it came, for a problem report.
+    last: Mutex<Option<(Instant, Event)>>,
+    starts: AtomicU32,
 }
 
 pub struct Supervisor {
@@ -32,19 +34,14 @@ fn write(inner: &Inner, c: &Command) {
     }
 }
 
-fn log_file(app: &AppHandle) -> Option<File> {
-    let dir = app.path().app_log_dir().ok()?;
-    fs::create_dir_all(&dir).ok()?;
-    let p = dir.join("recorder.log");
-    if fs::metadata(&p).is_ok_and(|m| m.len() > 1_000_000) {
-        let _ = fs::rename(&p, dir.join("recorder.old.log"));
-    }
-    OpenOptions::new().create(true).append(true).open(p).ok()
-}
-
 impl Supervisor {
     pub fn new(app: AppHandle) -> Self {
         Self { app, inner: Default::default() }
+    }
+
+    /// The newest status, and how often the recorder was started.
+    pub fn now(&self) -> (Option<(Instant, Event)>, u32) {
+        (self.inner.last.lock().clone(), self.inner.starts.load(Relaxed))
     }
 
     pub fn send(&self, c: &Command) {
@@ -70,6 +67,7 @@ impl Supervisor {
             while !inner.stopping.load(Relaxed) {
                 let t = Instant::now();
                 if let Err(e) = run_once(&app, &inner) {
+                    crate::report::log(&format!("recorder: {e}"));
                     let _ = app.emit("recorder", Event::Error { message: format!("The recorder could not start: {e}") });
                 }
                 if inner.stopping.load(Relaxed) {
@@ -103,9 +101,10 @@ fn run_once(app: &AppHandle, inner: &Inner) -> std::io::Result<()> {
         .args(["--recorder", &cfg])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(log_file(app).map_or(Stdio::null(), Stdio::from))
+        .stderr(crate::report::open("recorder").map_or(Stdio::null(), Stdio::from))
         .creation_flags(NO_WINDOW)
         .spawn()?;
+    inner.starts.fetch_add(1, Relaxed);
     let out = child.stdout.take().expect("piped");
     *inner.stdin.lock() = child.stdin.take();
     *inner.child.lock() = Some(child);
@@ -116,6 +115,7 @@ fn run_once(app: &AppHandle, inner: &Inner) -> std::io::Result<()> {
     for line in BufReader::new(out).lines() {
         let Ok(ev) = serde_json::from_str::<Event>(&line?) else { continue };
         if let Event::Status { state, detail, .. } = &ev {
+            *inner.last.lock() = Some((Instant::now(), ev.clone()));
             let t = match state.as_str() {
                 "recording" => format!("Hindsight: recording {detail}"),
                 "paused" => "Hindsight: paused".into(),
@@ -136,7 +136,10 @@ fn run_once(app: &AppHandle, inner: &Inner) -> std::io::Result<()> {
     }
     *inner.stdin.lock() = None;
     if let Some(mut c) = inner.child.lock().take() {
-        let _ = c.wait();
+        let code = c.wait();
+        if !inner.stopping.load(Relaxed) {
+            crate::report::log(&format!("the recorder ended by itself, {}", code.map_or("unknown code".into(), |c| c.to_string())));
+        }
     }
     Ok(())
 }

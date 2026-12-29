@@ -26,6 +26,7 @@ if (read('git', ['tag', '-l', tag])) stop(tag + ' was already released')
 
 const conf = path.join(root, 'app', 'src-tauri', 'tauri.conf.json')
 fs.writeFileSync(conf, fs.readFileSync(conf, 'utf8').replace(/"version": "[^"]+"/, `"version": "${version}"`))
+run(process.execPath, ['--test', path.join(root, 'app', 'test', 'editor.test.js')])
 run('cargo', ['test', '-p', 'recorder', '-p', 'hindsight'])
 run(process.execPath, [path.join(root, 'app', 'node_modules', '@tauri-apps', 'cli', 'tauri.js'), 'build'], path.join(root, 'app'))
 

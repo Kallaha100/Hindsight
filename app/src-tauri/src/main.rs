@@ -2,6 +2,7 @@
 
 mod compile;
 mod edit;
+mod report;
 mod share;
 mod soundboard;
 mod supervisor;
@@ -353,16 +354,19 @@ fn open_window(app: &AppHandle) {
     // Built on demand and destroyed on close, so the tray app stays small.
     let app = app.clone();
     std::thread::spawn(move || {
-        // Tests stay out of the way of whatever the user is doing.
-        let aside = std::env::var_os("HINDSIGHT_DATA").and(std::env::var_os("HINDSIGHT_TEST_ASIDE")).is_some();
         let w = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
             .title("Hindsight")
             .inner_size(1180.0, 780.0)
             .min_inner_size(860.0, 600.0)
             .theme(Some(tauri::Theme::Dark))
             .background_color(tauri::window::Color(23, 24, 28, 255));
-        let _ = if aside { w.position(-9000.0, -9000.0).focused(false).skip_taskbar(true) } else { w.center() }.build();
+        let _ = if aside() { w.position(-9000.0, -9000.0).focused(false).skip_taskbar(true) } else { w.center() }.build();
     });
+}
+
+/// Tests stay out of the way of whatever the user is doing.
+pub fn aside() -> bool {
+    std::env::var_os("HINDSIGHT_DATA").and(std::env::var_os("HINDSIGHT_TEST_ASIDE")).is_some()
 }
 
 fn main() {
@@ -382,9 +386,10 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![info, set_config, begin, save_clip, set_paused, set_autostart, clips, delete_clips, combine_clips, cancel_combine, reveal, pick_folder, pick_game, share::share, share::share_info, share::set_share_limit, share::share_edit, share::share_again, share::share_drag, share::share_copy, edit::track_audio, edit::clean_audio, edit::load_edit, edit::store_edit, edit::filmstrip, edit::pick_sound, edit::sound_audio, edit::export_edit, edit::cancel_export, update::update_status, update::check_update, update::install_update, soundboard::soundboard_info, soundboard::soundboard_on, soundboard::soundboard_add, soundboard::soundboard_remove, soundboard::soundboard_play, soundboard::soundboard_stop, soundboard::install_cable, soundboard::open_page, compile::comp_load, compile::comp_store, compile::comp_pick, compile::comp_import, compile::comp_render, compile::comp_save_to, compile::comp_pictures, compile::comp_size, compile::comp_save, compile::comp_show, compile::comp_cancel, compile::comp_listen, compile::speech_info, compile::speech_get, compile::speech_remove])
+        .invoke_handler(tauri::generate_handler![info, set_config, begin, save_clip, set_paused, set_autostart, clips, delete_clips, combine_clips, cancel_combine, reveal, pick_folder, pick_game, share::share, share::share_info, share::set_share_limit, share::share_edit, share::share_again, share::share_drag, share::share_copy, edit::track_audio, edit::clean_audio, edit::load_edit, edit::store_edit, edit::filmstrip, edit::pick_sound, edit::sound_audio, edit::export_edit, edit::cancel_export, update::update_status, update::check_update, update::install_update, soundboard::soundboard_info, soundboard::soundboard_on, soundboard::soundboard_add, soundboard::soundboard_remove, soundboard::soundboard_play, soundboard::soundboard_stop, soundboard::install_cable, soundboard::open_page, compile::comp_load, compile::comp_store, compile::comp_pick, compile::comp_import, compile::comp_render, compile::comp_save_to, compile::comp_pictures, compile::comp_size, compile::comp_save, compile::comp_show, compile::comp_cancel, compile::comp_listen, compile::speech_info, compile::speech_get, compile::speech_remove, report::log_problem, report::report_text, report::report_save, report::report_show])
         .setup(move |app| {
             let h = app.handle().clone();
+            report::start(&h);
             let config = load(&config_path(&h));
             let _ = h.asset_protocol_scope().allow_directory(&config.clips_dir, true);
             recorder::share::clean(&config.clips_dir);

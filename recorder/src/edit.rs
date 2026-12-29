@@ -1,4 +1,5 @@
 //! Turns an edit into a new clip. The clips it is made from are never changed.
+use crate::compile::{subtitle_filter, subtitle_input, Picture};
 use crate::ring::Kind;
 use crate::save::{finish_from, meta_dir, Clip, TrackInfo};
 use crate::share::encode_with;
@@ -188,6 +189,16 @@ pub struct Sound {
     pub fade_out: f64,
 }
 
+/// Pictures of subtitles, in order and never at the same time. All are as wide as the video and equally tall.
+#[derive(Clone, Debug)]
+pub struct Subtitles {
+    pub pictures: Vec<Picture>,
+    /// Shown in between, see-through and the same size.
+    pub blank: PathBuf,
+    /// How far down they go.
+    pub top: u32,
+}
+
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Edit {
     pub title: String,
@@ -213,6 +224,8 @@ pub struct Edit {
     /// How much of the noise to take away, 0 to 100.
     #[serde(default = "crate::save::full")]
     pub clean_percent: u32,
+    #[serde(skip)]
+    pub subtitles: Option<Subtitles>,
 }
 
 fn tall() -> (u32, u32) {
@@ -308,11 +321,13 @@ fn zoom_filter(zooms: &[Zoom], w: u32, h: u32, fps: u32, total: u64) -> String {
 
 pub struct Job {
     pub inputs: Vec<OsString>,
+    /// The graph expects the subtitles, if there are any, as one more input after these.
     pub graph: String,
     pub tracks: Vec<TrackInfo>,
     pub size: (u32, u32),
     pub fps: u32,
     pub seconds: f64,
+    pub frames: u64,
 }
 
 /// `cleaned` has the noise-free microphone of each clip that has one, by clip file.
@@ -432,10 +447,17 @@ pub fn build(e: &Edit, clips: &[Clip], cleaned: &BTreeMap<PathBuf, PathBuf>) -> 
         writeln!(g, "[q{j}];")?;
         writeln!(g, "[p{j}][q{j}]overlay=0:0:format=yuv420:enable='gte(t,{:.4})*lt(t,{:.4})'[p{}];", o.start, o.end, j + 1)?;
     }
-    write!(g, "[p{}]trim=end_frame={frames_total},format=yuv420p[vout]", e.overlays.len())?;
+    let sounds: Vec<&Sound> = e.sounds.iter().filter(|s| s.volume > 0.001 && s.start < seconds && s.seconds > 0.01).collect();
+    let done = match subtitles(e) {
+        Some(s) => {
+            writeln!(g, "{}", subtitle_filter(e.overlays.len(), base + e.overlays.len() + sounds.len(), s.top))?;
+            "ps".into()
+        }
+        None => format!("p{}", e.overlays.len()),
+    };
+    write!(g, "[{done}]trim=end_frame={frames_total},format=yuv420p[vout]")?;
 
     // Added sounds share one extra track, so the clip can be edited again later.
-    let sounds: Vec<&Sound> = e.sounds.iter().filter(|s| s.volume > 0.001 && s.start < seconds && s.seconds > 0.01).collect();
     if !sounds.is_empty() {
         for (j, s) in sounds.iter().enumerate() {
             inputs.extend(["-i".into(), s.file.clone().into()]);
@@ -463,7 +485,11 @@ pub fn build(e: &Edit, clips: &[Clip], cleaned: &BTreeMap<PathBuf, PathBuf>) -> 
         (0..tracks.len()).try_for_each(|k| write!(g, "[m{k}]"))?;
         write!(g, "amix=inputs={}:normalize=0,alimiter=limit=0.97:level=disabled:latency=1[mix]", tracks.len())?;
     }
-    Ok(Job { inputs, graph: g, tracks, size, fps, seconds })
+    Ok(Job { inputs, graph: g, tracks, size, fps, seconds, frames: frames_total })
+}
+
+fn subtitles(e: &Edit) -> Option<&Subtitles> {
+    e.subtitles.as_ref().filter(|s| !s.pictures.is_empty())
 }
 
 struct Temp(PathBuf);
@@ -491,6 +517,9 @@ pub fn render(work: &Path, e: &Edit, clips: &[Clip], out: &Path, quality: f64, c
     let graph = work.join("graph.txt");
     fs::write(&graph, &job.graph)?;
     let mut before = job.inputs.clone();
+    if let Some(s) = subtitles(e) {
+        before.extend(subtitle_input(&work.join("subtitles.txt"), &s.pictures, &s.blank, job.fps, job.frames)?);
+    }
     before.extend(["-/filter_complex".into(), graph.into(), "-map".into(), "[vout]".into()]);
     let mut after: Vec<OsString> = vec![];
     if !job.tracks.is_empty() {
@@ -634,5 +663,51 @@ mod tests {
         assert!(build(&Edit { segments: vec![seg("gone", 0.0, 1.0)], ..Default::default() }, &c, &none()).is_err());
         assert!(build(&Edit { segments: vec![seg("a", f64::NAN, 1.0)], ..Default::default() }, &c, &none()).is_err());
         assert!(build(&Edit { segments: vec![seg("a", 0.0, 1.0); MAX_PARTS + 1], ..Default::default() }, &c, &none()).is_err());
+    }
+
+    /// Saves a real edit with a cut, a crop, text, music and subtitles, and checks when the subtitles show.
+    #[test]
+    #[ignore]
+    fn real_subtitles() {
+        let dir = std::env::temp_dir().join(format!("hindsight-editsubs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let make = |args: &str| crate::save::ffmpeg(&args.replace("@/", &(dir.display().to_string().replace('\\', "/") + "/")).split(' ').map(OsString::from).collect::<Vec<_>>()).unwrap();
+        make("-f lavfi -i color=blue:s=640x360:r=30:d=4 -f lavfi -i sine=300:d=4 -c:v libopenh264 -b:v 2M -c:a aac @/a.mp4");
+        make("-f lavfi -i sine=900:d=2 @/s.wav");
+        make("-f lavfi -i color=red:s=202x100:r=1:d=1,format=rgba -frames:v 1 @/red.png");
+        make("-f lavfi -i color=black@0:s=202x100:r=1:d=1,format=rgba -frames:v 1 @/blank.png");
+        make("-f lavfi -i color=black@0:s=202x360:r=1:d=1,format=rgba -frames:v 1 @/text.png");
+        let (a, png) = (dir.join("a.mp4"), |n: &str| dir.join(n));
+        let mut c = clip("a", &[("game", Kind::Game)]);
+        (c.file, c.seconds, c.width, c.height) = (a.clone(), 4.0, 640, 360);
+        c.tracks[0].stream = 0;
+        let part = |start: f64, end: f64| Segment { file: a.clone(), start, end, fade_in: 0.0, fade_out: 0.0, audio: Default::default() };
+        let mut e = Edit {
+            segments: vec![part(0.0, 1.0), part(2.0, 4.0)],
+            crop_x: Some(0.5),
+            crop_shape: (9, 16),
+            overlays: vec![Overlay { png: png("text.png"), start: 0.5, end: 2.0, fade_in: 0.2, fade_out: 0.0 }],
+            sounds: vec![Sound { file: png("s.wav"), start: 0.5, offset: 0.0, seconds: 1.0, volume: 1.0, fade_in: 0.0, fade_out: 0.0 }],
+            ..Default::default()
+        };
+        // Two that touch, across the cut, and one until the very end.
+        let show = |start: f64, end: f64| Picture { png: png("red.png"), start, end };
+        e.subtitles = Some(Subtitles { pictures: vec![show(0.5, 0.8), show(0.8, 1.5), show(2.5, 3.0)], blank: png("blank.png"), top: 260 });
+        let red = |e: &Edit| {
+            let j = render(&dir, e, std::slice::from_ref(&c), &png("out.mp4"), 1.0, &false.into(), &|_| {}).unwrap();
+            assert_eq!((j.size, j.frames, j.tracks.len()), ((202, 360), 90, 2));
+            make("-y -i @/out.mp4 -vf scale=1:9:flags=area,format=rgb24 -fps_mode passthrough -f rawvideo @/f.raw");
+            let f = fs::read(png("f.raw")).unwrap();
+            assert_eq!(f.len(), 90 * 27);
+            f.chunks_exact(27).enumerate().filter(|(_, p)| p[24] > 150 && p[26] < 90 && p[2] > 150).map(|(i, _)| i).collect::<Vec<_>>()
+        };
+        assert_eq!(red(&e), (15..45).chain(75..90).collect::<Vec<_>>());
+        e.subtitles = None;
+        assert!(red(&e).is_empty());
+        // A picture that isn't see-through would move everything, so it is refused.
+        make("-f lavfi -i color=red:s=202x100:r=1:d=1,format=rgb24 -frames:v 1 @/bad.png");
+        e.subtitles = Some(Subtitles { pictures: vec![Picture { png: png("bad.png"), start: 0.0, end: 1.0 }], blank: png("blank.png"), top: 260 });
+        assert!(render(&dir, &e, std::slice::from_ref(&c), &png("bad.mp4"), 1.0, &false.into(), &|_| {}).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

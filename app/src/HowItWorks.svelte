@@ -10,7 +10,7 @@
   <dt>Other people's voices are recorded</dt>
   <dd>Clips include Discord calls, your microphone and other programs that make sound. Let the people you talk to know. In some places you need their permission.</dd>
   <dt>Everything stays on this PC</dt>
-  <dd>There is no account, and Hindsight doesn't upload anything. Clips are saved in <span class="path">{s.config.clips_dir}</span>, and nothing is deleted unless you delete it. It only goes online to ask GitHub for new versions, which you can turn off in Settings, and to download extra parts for beta features when you ask for them: VB-CABLE for the soundboard, and speech recognition for subtitles. Subtitles are made on this PC, so what you say never leaves it.</dd>
+  <dd>There is no account, and Hindsight doesn't upload anything. Clips are saved in <span class="path">{s.config.clips_dir}</span>, and nothing is deleted unless you delete it. It only goes online to ask GitHub for new versions, which you can turn off in Settings, and to download extra parts for beta features when you ask for them: VB-CABLE for the soundboard, and speech recognition for subtitles. Subtitles are made on this PC, so what you say never leaves it. A problem report is a text file that you read and send yourself.</dd>
   <dt>It stays out of your games</dt>
   <dd>Hindsight uses the capture features built into Windows. It doesn't change games, read their memory or install drivers. Only the soundboard needs a virtual microphone, and you choose that yourself. Anti-cheat programs make their own decisions, so no recorder can guarantee they will all accept it.</dd>
 </dl>

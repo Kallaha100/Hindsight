@@ -12,7 +12,12 @@ export const history = new Map()
 const KEEP = 125_000
 let noteTimer
 
-export function note(text, bad = false) {
+/// Keeps a problem in the log for "Report a problem". Never put a title or file name of the user in it.
+export const log = (text) => { invoke('log_problem', { text: String(text) }).catch(() => {}) }
+
+/// `why` is what the log gets instead of the text. False when it isn't a problem.
+export function note(text, bad = false, why = text) {
+  if (bad && why) log(why)
   clearTimeout(noteTimer)
   s.note = { text, bad }
   noteTimer = setTimeout(() => (s.note = null), bad ? 7000 : 3000)
@@ -65,7 +70,7 @@ function onEvent(e) {
       if (e.joined && s.editing?.file === e.clip.file) s.editing = s.clips.find((c) => c.file === e.clip.file) ?? s.editing
     }).catch(() => {})
     note(e.joined ? 'Added to your last clip' : 'Clip saved')
-  } else if (e.event === 'error') { s.saving = false; note(e.message, true) }
+  } else if (e.event === 'error') { s.saving = false; note(e.message, true, false) } // the recorder has logged it
 }
 
 export async function installUpdate() { try { await call('install_update') } catch {} }

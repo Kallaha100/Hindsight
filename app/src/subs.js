@@ -1,8 +1,10 @@
 // Subtitles: how they look, when each picture of them shows, and what happens to them when a video is edited.
 // The preview and the saved video both draw with `drawSubs`, so they always match.
 import { FONT } from './player.js'
+import { png } from './png.js'
 
 export const STYLE = { mode: 'lines', size: 0.055, x: 0.5, y: 0.93, you: '#5fd3a4', friends: '#a9b0ff', other: '#ffffff' }
+export const COLORS = [['#ffffff', 'White'], ['#ff2d2d', 'Red'], ['#ffd84d', 'Yellow'], ['#5fd3a4', 'Green'], ['#7cc4ff', 'Blue'], ['#a9b0ff', 'Lilac'], ['#111111', 'Black']]
 export const WHO = { you: 'You', friends: 'Discord', other: 'Everyone' }
 const DENSE = /[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff]/
 
@@ -92,6 +94,21 @@ export function drawSubs(c, w, h, style, show) {
     for (const p of l.line) { c.fillStyle = p.color; c.fillText(p.t, x + p.x, y) }
   })
   return { x: mid - wide / 2 - edge, y: bottom - tall - edge / 2, w: wide + edge * 2, h: tall + edge }
+}
+
+/// Draws all these pictures for a video of W by H and hands them to `put` as PNGs, which says what to call each one.
+/// They only are a strip of the video, which makes hundreds of them quick to save. The blank one is for in between.
+export async function strips(frames, W, H, style, put) {
+  const make = (w, h) => { const cv = document.createElement('canvas'); cv.width = w; cv.height = h; return [cv, cv.getContext('2d', { willReadFrequently: true })] }
+  const [, g] = make(1, 1)
+  let top = H, bottom = 0
+  for (const f of frames) { const b = drawSubs(g, W, H, style, f.show); if (b) { top = Math.min(top, b.y); bottom = Math.max(bottom, b.y + b.h) } }
+  if (bottom <= top) return null
+  top = Math.max(0, Math.floor(top)) & ~1; bottom = Math.min(H, Math.ceil(bottom / 2) * 2)
+  const [cv, q] = make(W, bottom - top), known = new Map(), blank = await put(png(cv))
+  q.translate(0, -top)
+  for (const f of frames) if (!known.has(f.key)) { q.clearRect(0, top, W, bottom - top); drawSubs(q, W, H, style, f.show); known.set(f.key, await put(png(cv))) }
+  return { blank, top, of: (f) => known.get(f.key) }
 }
 
 /// Where a moment of the old edit is in the new one, or null if it was cut out.

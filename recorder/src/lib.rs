@@ -15,6 +15,7 @@ pub mod selftest;
 pub mod share;
 pub mod soundboard;
 pub mod speech;
+pub mod system;
 pub mod ui;
 pub mod util;
 pub mod video;

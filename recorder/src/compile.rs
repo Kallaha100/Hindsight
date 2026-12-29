@@ -99,6 +99,7 @@ pub fn import(file: &Path, copy: &Path, thumb: &Path, cancel: &AtomicBool, progr
 }
 
 /// A subtitle picture and when it shows, in seconds of its part.
+#[derive(Clone, Debug)]
 pub struct Picture {
     pub png: PathBuf,
     pub start: f64,
@@ -151,7 +152,7 @@ fn with_alpha(png: &Path) -> bool {
 }
 
 /// A list of pictures that FFmpeg reads as one video, exact to the frame.
-fn subtitle_list(p: &Part, blank: &Path, fps: u32, frames: u64) -> String {
+pub(crate) fn subtitle_list(pictures: &[Picture], blank: &Path, fps: u32, frames: u64) -> String {
     let mut s = String::from("ffconcat version 1.0\n");
     let mut add = |f: &Path, n: u64| {
         if n > 0 {
@@ -160,7 +161,7 @@ fn subtitle_list(p: &Part, blank: &Path, fps: u32, frames: u64) -> String {
     };
     let frame = |t: f64| ((t.max(0.0) * fps as f64 - 1e-3).ceil() as u64).min(frames);
     let mut at = 0;
-    for q in &p.subtitles {
+    for q in pictures {
         let (a, b) = (frame(q.start).max(at), frame(q.end));
         if b > a {
             add(blank, a - at);
@@ -171,6 +172,22 @@ fn subtitle_list(p: &Part, blank: &Path, fps: u32, frames: u64) -> String {
     // Not one frame more, or the picture underneath would go on for as long.
     add(blank, frames - at);
     s
+}
+
+/// Writes the list and returns how FFmpeg opens it.
+pub(crate) fn subtitle_input(list: &Path, pictures: &[Picture], blank: &Path, fps: u32, frames: u64) -> Result<[OsString; 6]> {
+    // FFmpeg starts over when pictures of another kind follow, which would move everything in time.
+    if pictures.iter().map(|q| q.png.as_path()).chain([blank]).any(|f| !with_alpha(f)) {
+        bail!("A subtitle couldn't be drawn");
+    }
+    fs::write(list, subtitle_list(pictures, blank, fps, frames))?;
+    Ok(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.into()])
+}
+
+/// The last picture stays until the video ends, so one that lasts until then is not gone after a frame.
+/// Puts subtitles from `input` on picture `[p{on}]` and calls the result `[ps]`.
+pub(crate) fn subtitle_filter(on: usize, input: usize, top: u32) -> String {
+    format!("[{input}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p[qs];\n[p{on}][qs]overlay=0:{top}:format=yuv420:eof_action=repeat[ps];")
 }
 
 fn encode_part(work: &Path, i: usize, plan: &Plan, n: u64, cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Result<()> {
@@ -193,16 +210,8 @@ fn encode_part(work: &Path, i: usize, plan: &Plan, n: u64, cancel: &AtomicBool, 
         last = j + 1;
     }
     if let (Some((blank, top)), false) = (&plan.blank, p.subtitles.is_empty()) {
-        // FFmpeg starts over when pictures of another kind follow, which would move everything in time.
-        for f in p.subtitles.iter().map(|q| &q.png).chain([blank]) {
-            if !with_alpha(f) {
-                bail!("A subtitle couldn't be drawn");
-            }
-        }
-        let list = work.join(format!("s{i}.txt"));
-        fs::write(&list, subtitle_list(p, blank, fps, n))?;
-        inputs.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(), "-i".into(), list.into()]);
-        writeln!(g, "[{}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p[qs];\n[p{last}][qs]overlay=0:{top}:format=yuv420:eof_action=pass[ps];", last + 1)?;
+        inputs.extend(subtitle_input(&work.join(format!("s{i}.txt")), &p.subtitles, blank, fps, n)?);
+        writeln!(g, "{}", subtitle_filter(last, last + 1, *top))?;
         writeln!(g, "[ps]trim=end_frame={n},format=yuv420p[v];")?;
     } else {
         writeln!(g, "[p{last}]trim=end_frame={n},format=yuv420p[v];")?;
@@ -309,7 +318,7 @@ mod tests {
     fn subtitle_lists_cover_the_whole_part() {
         let mut p = part(3.0);
         p.subtitles = vec![Picture { png: "C:\\it's\\1.png".into(), start: 1.0, end: 1.5 }, Picture { png: "2.png".into(), start: 1.5, end: 9.0 }];
-        let s = subtitle_list(&p, Path::new("b.png"), 30, 90);
+        let s = subtitle_list(&p.subtitles, Path::new("b.png"), 30, 90);
         let sum: f64 = s.lines().filter_map(|l| l.strip_prefix("duration ")?.parse::<f64>().ok()).sum();
         assert!((sum - 3.0).abs() < 1e-3, "{s}");
         assert!(s.contains("C:/it'\\''s/1.png"));

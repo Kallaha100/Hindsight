@@ -47,7 +47,10 @@ pub fn apply(app: &AppHandle, c: &Config) {
             *b = Some(Board::start(
                 set,
                 move |s| {
-                    *a1.state::<App>().soundboard.status.lock() = s.clone();
+                    let old = std::mem::replace(&mut *a1.state::<App>().soundboard.status.lock(), s.clone());
+                    if let Some(p) = s.problem.as_ref().filter(|p| old.problem.as_ref() != Some(p)) {
+                        crate::report::log(&format!("soundboard: {p}"));
+                    }
                     let _ = a1.emit("soundboard", s);
                 },
                 move |part| a2.state::<App>().sup.send(&Command::Played { part }),

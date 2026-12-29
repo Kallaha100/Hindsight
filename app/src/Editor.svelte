@@ -5,10 +5,17 @@
   import { listen } from '@tauri-apps/api/event'
   import { s, call, src, time, loadClips, note } from './store.svelte.js'
   import { Player, drawItem, drawFaded, zoomAt, windowOf, fadeAt, fit, shapePath, SHAPES, CURVES } from './player.js'
+  import { STYLE, showing, drawSubs, reworded, retimed } from './subs.js'
+  import { placed, apart, audible, base } from './place.js'
+  import { transcribe, whose, step, busy } from './speech.svelte.js'
+  import { matches } from './search.js'
   import { whole, levelAt, shown as blocks, curve, take } from './sound.js'
   import { buildRequest, freshEdit, shapeOf, widthOf } from './request.js'
   import Icon from './Icon.svelte'
   import Slider from './Slider.svelte'
+  import Search from './Search.svelte'
+  import SubsDialog from './SubsDialog.svelte'
+  import SubsPanel from './SubsPanel.svelte'
   /// `nested` is set while editing one video of a compilation: { edit, title, done(edit, title), leave() }.
   let { clip, nested = null } = $props()
 
@@ -24,8 +31,8 @@
   let used = $state([start]) // every clip taking part
   let past = $state([]), future = $state([])
   let pos = $state(0), playing = $state(false), loading = $state(true)
-  let sel = $state(null) // { kind: 'part' | 'text' | 'zoom' | 'sound', id }
-  let job = $state(null), picker = $state(), asking = $state()
+  let sel = $state(null) // { kind: 'part' | 'text' | 'zoom' | 'sound' | 'cue' | 'subs', id }
+  let job = $state(null), picker = $state(), asking = $state(), subs = $state(), query = $state('')
   let stage, overlay = $state(), strip = $state(), pane = $state(), timeline = $state(), waves = $state({}), film = $state(), ruler = $state()
   let stageW = $state(0), stageH = $state(0), frozen = $state(null), viewW = $state(0), viewL = $state(0)
   let level = $state(1), showCuts = $state(true) // how far the timeline is zoomed in, and whether removed footage is on it
@@ -84,6 +91,11 @@
   const text = $derived(sel?.kind === 'text' ? edit.texts.find((x) => x.id === sel.id) : null)
   const zoom = $derived(sel?.kind === 'zoom' ? edit.zooms.find((x) => x.id === sel.id) : null)
   const sound = $derived(sel?.kind === 'sound' ? edit.sounds.find((x) => x.id === sel.id) : null)
+  /// The subtitles as they are in the edited video. The edit itself has them in seconds of their clips.
+  const cues = $derived(edit.subs ? placed($state.snapshot(edit.subs.cues), $state.snapshot(edit.segments)) : [])
+  const cue = $derived(sel?.kind === 'cue' ? cues.find((x) => x.q === sel.id) : null)
+  const subbing = $derived(cues.length > 0 && (!!cue || sel?.kind === 'subs'))
+  const spoken = $derived(cues.findLast((x) => pos >= x.start - 1e-6 && pos < x.end)?.id)
   // While a zoom is being set up, show the whole picture with a frame on it instead of the effect.
   const shown = $derived(playing ? pos : Math.floor(pos * start.fps + 1e-3) / start.fps) // whole frames, like the saved clip
   const framing = $derived(zoom && !playing ? windowOf(zoom) : null)
@@ -102,6 +114,7 @@
     return { rows, count: ends.length }
   }
   const groups = $derived([
+    { kind: 'cue', icon: 'subs', name: 'Subtitles', list: cues },
     { kind: 'zoom', icon: 'zoom', name: 'Zoom', list: edit.zooms },
     { kind: 'text', icon: 'text', name: 'Text', list: edit.texts.filter((t) => !t.shape) },
     { kind: 'text', icon: 'shapes', name: 'Symbols', list: edit.texts.filter((t) => t.shape) },
@@ -148,7 +161,7 @@
         }
       }
     })
-    return () => { un.then((f) => f()); remember(); player.close(); if (job) call('cancel_export') }
+    return () => { gone = true; if (hearing) invoke('comp_cancel', { kind: 'listen' }); un.then((f) => f()); remember(); player.close(); if (job) call('cancel_export') }
   })
 
   // ---- unfinished edits are kept with the clip ----
@@ -159,19 +172,19 @@
     if (nested) title = nested.title
     if (v?.edit) {
       // Clips are found by name, in case the folder was moved.
-      const base = (f) => f.split(/[\\/]/).pop(), e = { ...fresh(), ...v.edit }
+      const e = { ...fresh(), ...v.edit }
       const find = (f) => [start, ...$state.snapshot(s.clips)].find((c) => base(c.file) === base(f))
       const all = e.segments.length
       e.segments = e.segments.filter((g) => find(g.file)).map((g) => ({ ...g, file: find(g.file).file }))
       if (e.segments.length) {
         const extra = [...new Set(e.segments.map((g) => g.file))].filter((f) => f !== start.file).map(find)
-        n = Math.max(1, ...['segments', 'texts', 'zooms', 'sounds'].flatMap((k) => e[k].map((x) => x.id)))
+        n = Math.max(1, ...['segments', 'texts', 'zooms', 'sounds'].flatMap((k) => e[k].map((x) => x.id)), ...(e.subs?.cues ?? []).map((x) => x.id))
         const lost = []
         for (const f of new Set(e.sounds.map((a) => a.file))) await player.loadSound(f).catch(() => lost.push(f))
         e.sounds = e.sounds.filter((a) => !lost.includes(a.file))
         used = [start, ...extra]; edit = e; title = v.title || start.title
-        if (lost.length) note(`${base(lost[0])} is gone, so that sound was left out`, true)
-        else if (e.segments.length < all) note('A clip in this edit was deleted, so its part was left out', true)
+        if (lost.length) note(`${base(lost[0])} is gone, so that sound was left out`, true, 'a sound of an edit is gone')
+        else if (e.segments.length < all) note('A clip in this edit was deleted, so its part was left out', true, false)
         clampItems()
       }
     }
@@ -194,6 +207,8 @@
   function complete() { settle(); nested.done(JSON.stringify($state.snapshot(edit)) === untouched ? null : $state.snapshot(edit), title.trim() || start.title) }
   function reset() { mark(); edit = fresh(); title = start.title; sel = null; after() }
 
+  /// A compilation makes its own subtitles. Those made earlier can always be changed.
+  const subtitled = $derived(!nested && (s.config.beta || cues.length > 0))
   const hasMic = $derived(tracks.some((t) => t.kind === 'mic'))
   // Clean the microphones once they are needed. Until then the originals play.
   $effect(() => {
@@ -398,7 +413,92 @@
     else note('Hold M while it plays to mute that part')
   }
 
+  // ---- subtitles ----
+  let gone = false, hearing = false, lang = $state(localStorage.getItem('subs-lang') ?? 'auto')
+  const setLang = (v) => { lang = v; localStorage.setItem('subs-lang', v) }
+  const looks = () => { try { return { ...STYLE, ...JSON.parse(localStorage.getItem('subs-style')) } } catch { return { ...STYLE } } }
+  const keepLooks = () => localStorage.setItem('subs-style', JSON.stringify(edit.subs.style))
+  /// The clips taking part, and those nobody listened to yet.
+  const parts = $derived(used.filter((c) => edit.segments.some((g) => g.file === c.file))), unheard = $derived(parts.filter((c) => !edit.subs?.heard.includes(base(c.file))))
+  const lost = (l) => edit.subs?.cues.filter((q) => l.some((c) => base(c.file) === q.file)).length ?? 0
+  const choices = $derived([
+    ...(edit.subs && unheard.length && unheard.length < parts.length ? [{ id: 'new', name: 'Only new clips', small: `${unheard.length} without subtitles. Your changes to the others stay.`, lost: lost(unheard) }] : []),
+    { id: 'all', name: edit.subs ? 'Everything again' : 'The whole video', small: 'Every clip in this edit', lost: lost(parts) },
+  ])
+  function subtitles() {
+    player.pause()
+    if (cues.length && !busy()) sel = { kind: 'subs' }; else subs.show(choices[0].id)
+  }
+  /// Whether a voice was muted or cut out at this moment of its clip.
+  function silent(c, tracks, t) {
+    const here = edit.segments.filter((g) => g.file === c.file && t >= g.start && t < g.end)
+    return here.length > 0 && here.every((g) => tracks.every((x) => { const o = g.audio?.[x.id], p = o?.find((p) => t >= p.a && t < p.b); return o && !(p && levelAt(p, t) > 0.02) }))
+  }
+  async function hear(scope, download) {
+    let list
+    hearing = true
+    try {
+      const r = await transcribe(() => {
+        if (gone) throw 'Cancelled'
+        list = (scope === 'new' ? unheard : parts).map((c) => ({ c, voices: c.tracks.filter((t) => whose(t) && (edit.volumes[t.id] ?? 1) > 0.001) }))
+        const v = list.flatMap((x, item) => x.voices.map((t) => ({ item, who: whose(t), file: x.c.file, stream: t.stream })))
+        if (!v.length) throw 'There is no microphone or Discord sound to listen to, or it is muted'
+        return $state.snapshot(v)
+      }, lang, download)
+      if (gone) return -1
+      const files = list.map((x) => base(x.c.file))
+      const found = audible(r.cues.filter((q) => q.start < list[q.item].c.seconds), (q, t) => silent(list[q.item].c, list[q.item].voices.filter((x) => whose(x) === q.who), t))
+        .map(({ item, ...q }) => ({ ...q, end: Math.min(q.end, list[item].c.seconds), id: uid(), file: files[item] }))
+      if (found.length || edit.subs) {
+        mark()
+        const old = edit.subs, stay = old?.cues.filter((q) => !files.includes(q.file)) ?? []
+        setCues([...stay, ...found], { style: old?.style ?? looks(), heard: [...new Set([...(old?.heard ?? []), ...files])] })
+      }
+      note(found.length ? `${found.length} ${found.length === 1 ? 'subtitle' : 'subtitles'} added` : 'No speech was found')
+      return found.length
+    } catch (e) {
+      if (e !== 'Cancelled') note(String(e), true)
+      return -1
+    } finally { hearing = false }
+  }
+  /// Without any subtitles left, the edit is as if there never were any.
+  function setCues(cues, more = edit.subs) { if (cues.length) edit.subs = { ...more, cues }; else delete edit.subs }
+  const swap = (q) => { edit.subs.cues = edit.subs.cues.map((o) => (o.id === q.id ? q : o)) }
+  /// The subtitle behind one on the timeline, ready to be changed without touching what was cut away from it.
+  function mine(x) {
+    const { cue: q, rest } = apart($state.snapshot(edit.subs.cues.find((o) => o.id === x.q)), x.low, x.high, uid)
+    if (rest.length) edit.subs.cues.push(...rest)
+    swap(q)
+    return q
+  }
+  const byId = (id) => cues.find((x) => x.id === id)
+  function pick(id) { const x = byId(id); sel = { kind: 'cue', id: x.q }; if (!playing || spoken !== id) goTo(x) }
+  /// To the first whole frame that shows it.
+  const goTo = (x) => player.seek(Math.ceil(x.start * start.fps - 1e-3) / start.fps + 1e-3)
+  function setLook(k, v, tag) { mark(tag); edit.subs.style[k] = v; keepLooks() }
+  function addCue() {
+    mark(); player.pause()
+    const g = edit.segments[here], start = Math.max(g.start, Math.min(g.start + pos - starts[here], g.end - 0.5))
+    const q = reworded({ id: uid(), file: base(g.file), who: cue?.who ?? cues[0]?.who ?? 'you', text: '', start, end: Math.min(g.end, start + 2), words: [] }, 'New subtitle')
+    edit.subs.cues.push(q); sel = { kind: 'cue', id: q.id }
+  }
+  function moveCue(e, x, side) {
+    if (e.button) return
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    sel = { kind: 'cue', id: x.q }
+    const k = scale
+    let q = null
+    drag(e, (dx) => {
+      if (!q) { if (Math.abs(dx) < 3) return; mark(); q = mine(x) }
+      const d = dx / k
+      if (side === 'start') swap(retimed(q, Math.max(x.low, Math.min(q.end - 0.2, q.start + d)), q.end))
+      else if (side === 'end') swap(retimed(q, q.start, Math.min(x.high, Math.max(q.start + 0.2, q.end + d))))
+      else { const m = Math.max(x.low - q.start, Math.min(x.high - q.end, d)); swap(retimed(q, q.start + m, q.end + m)) }
+    }, () => { if (!q) goTo(x) })
+  }
+
   function remove() {
+    if (cue) { mark(); const { id } = mine(cue); setCues($state.snapshot(edit.subs.cues).filter((q) => q.id !== id)); sel = { kind: 'subs' }; return }
     if (snd) return cutSound()
     const item = text || zoom || sound
     if (item) {
@@ -440,9 +540,9 @@
     const len = item.end - item.start
     let from = Math.min(pos, Math.max(0, total - 0.5)), high = total
     if (kind === 'zoom') {
-      if (edit.zooms.some((z) => from >= z.start - 0.01 && from < z.end)) return note('There is already a zoom here. Move the playhead first.', true)
+      if (edit.zooms.some((z) => from >= z.start - 0.01 && from < z.end)) return note('There is already a zoom here. Move the playhead first.', true, false)
       high = Math.min(total, ...edit.zooms.filter((z) => z.start >= from).map((z) => z.start))
-      if (high - from < 0.2) return note('There is no room for a zoom here. Move the playhead first.', true)
+      if (high - from < 0.2) return note('There is no room for a zoom here. Move the playhead first.', true, false)
     }
     mark()
     x.start = from; x.end = Math.min(high, from + len)
@@ -482,7 +582,7 @@
     if (busy) { sel = { kind: 'zoom', id: busy.id }; player.pause(); return }
     const next = Math.min(total, ...edit.zooms.filter((z) => z.start >= pos).map((z) => z.start))
     const from = next === total ? Math.max(Math.min(pos, total - 0.5), 0, ...edit.zooms.map((z) => (z.end <= pos ? z.end : 0))) : pos
-    if (next - from < 0.4) return note('There is no room for a zoom here. Move the playhead first.', true)
+    if (next - from < 0.4) return note('There is no room for a zoom here. Move the playhead first.', true, false)
     mark(); player.pause()
     const z = { id: uid(), start: from, end: Math.min(next, from + 2.5), x: 0.5, y: 0.5, scale: 2, ease_in: 0.35, ease_out: 0.35, curve: 'smooth' }
     edit.zooms.push(z); sel = { kind: 'zoom', id: z.id }
@@ -538,7 +638,7 @@
     }, () => { if (kind === 'sound' && playing) player.play() })
   }
   const visible = $derived(edit.texts.filter((t) => pos >= t.start - 1e-6 && (pos < t.end || (pos >= total - 0.01 && t.end >= total - 0.01))))
-  let boxes = []
+  let boxes = [], subBox = null
   $effect(() => {
     if (!overlay) return
     const r = devicePixelRatio, w = frame.w, h = box.h
@@ -546,6 +646,8 @@
     const c = overlay.getContext('2d')
     c.scale(r, r)
     boxes = visible.map((t) => ({ t, ...drawFaded(c, w, h, t, t.id === text?.id && !playing ? 1 : fadeAt(shown - t.start, t.end - t.start, t)) }))
+    subBox = cues.length ? drawSubs(c, w, h, edit.subs.style, showing(cues, edit.subs.style.mode, Math.min(shown, total - 1e-3))) : null
+    if (subBox && !playing && subbing) { c.strokeStyle = '#ff6b4d'; c.lineWidth = 1.5; c.strokeRect(subBox.x, subBox.y, subBox.w, subBox.h) }
     const b = boxes.find((b) => b.t.id === text?.id)
     if (b) { c.strokeStyle = '#ff6b4d'; c.lineWidth = 1.5; c.strokeRect(b.x, b.y, b.w, b.h)
       if (b.t.shape) { const [x, y] = knob(b.t); c.fillStyle = '#fff'; c.beginPath(); c.arc(x, y, 6, 0, 7); c.fill(); c.stroke() } }
@@ -567,6 +669,16 @@
       mark(); const t = edit.texts.find((q) => q.id === hit.t.id), a = t.x, b = t.y
       sel = { kind: 'text', id: t.id }
       drag(e, (dx, dy) => { t.x = Math.max(0, Math.min(1, a + dx / frame.w)); t.y = Math.max(0, Math.min(1, b + dy / box.h)) })
+    } else if (subBox && x >= subBox.x && x <= subBox.x + subBox.w && y >= subBox.y && y <= subBox.y + subBox.h) {
+      // The box is kept inside the picture, so moving starts from where it is seen.
+      const st = edit.subs.style, cx = (subBox.x + subBox.w / 2) / frame.w, by = (subBox.y + subBox.h) / box.h
+      let going = false
+      if (!subbing) sel = { kind: 'subs' }
+      drag(e, (dx, dy) => {
+        if (!going) { if (Math.hypot(dx, dy) < 3) return; mark(); going = true }
+        const nx = cx + dx / frame.w
+        st.x = Math.abs(nx - 0.5) < 0.015 ? 0.5 : Math.max(0, Math.min(1, nx)); st.y = Math.max(0.05, Math.min(1, by + dy / box.h))
+      }, () => going && keepLooks())
     } else if (edit.crop) {
       mark(); const a = edit.cropX, room = box.w - frame.w
       drag(e, (dx) => { edit.cropX = room ? Math.max(0, Math.min(1, a + dx / room)) : 0.5 })
@@ -678,19 +790,27 @@
   const settle = () => { player.pause(); if (document.activeElement instanceof HTMLElement) document.activeElement.blur() }
   async function save() {
     settle(); job = { value: 0 }
-    const r = request()
+    let r
+    try { r = await request() } catch (e) { job = null; return note(String(e), true) }
+    if (gone || job?.stop) { job = null; return }
     if (r.title === start.title) r.title += ' edited'
     try { await call('export_edit', { edit: r }) } catch { job = null }
   }
   /// Only makes a small copy to send. Your clips stay as they are.
+  let sending = $state(false)
   async function share() {
-    settle(); await remember()
-    if (JSON.stringify($state.snapshot(edit)) === untouched) call('share', { file: start.file })
-    else call('share_edit', { file: start.file, edit: request() })
+    settle(); sending = true
+    try { await copyToSend() } catch (e) { note(String(e), true) }
+    sending = false
+  }
+  async function copyToSend() {
+    await remember()
+    if (JSON.stringify($state.snapshot(edit)) === untouched) await invoke('share', { file: start.file })
+    else await invoke('share_edit', { file: start.file, edit: await request() })
   }
 
   function keys(e) {
-    if (job || picker?.open || asking?.open || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && e.target.type !== 'range') return
+    if (job || document.querySelector('dialog[open]') || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && e.target.type !== 'range') return
     const k = e.key.toLowerCase()
     // Space always plays, also when a button was clicked last. Enter still presses that button.
     if (k === ' ') { e.preventDefault(); e.stopPropagation(); if (!e.repeat && !loading) playing ? player.pause() : player.play(); return }
@@ -734,7 +854,7 @@
     <button class="plain square" onclick={() => call('reveal', { file: start.file })} aria-label="Show in folder" title="Show the full clip in its folder"><Icon name="folder" /></button>
     {#if changed}<button class="plain" onclick={reset} title="Go back to the full clip. Undo brings your edit back.">Start over</button>{/if}
     {#if nested}<button class="main" onclick={complete} disabled={loading} title="Use this in the compilation. The full video is never changed."><Icon name="check" />Complete</button>
-    {:else}<button onclick={save} disabled={!!job || loading}><Icon name="save" />Save as new clip</button><button class="main" onclick={share} disabled={!!job || loading} title="Send a small copy. Your clips stay as they are."><Icon name="share" />Share</button>{/if}
+    {:else}<button onclick={save} disabled={!!job || loading}><Icon name="save" />Save as new clip</button><button class="main" onclick={share} disabled={!!job || loading || sending} title="Send a small copy. Your clips stay as they are."><Icon name="share" />Share</button>{/if}
   </header>
 
   <div class="work">
@@ -751,9 +871,9 @@
     </div>
 
     <aside>
-      <div class="add" role="group" aria-label="Add">
-        {#each [['text', 'Text', addText], ['shapes', 'Symbol', addSymbol], ['zoom', 'Zoom', addZoom], ['music', 'Sound', addSound], ['film', 'Clip', () => { player.pause(); picker.showModal() }]] as [icon, name, go]}
-          <button onclick={go} aria-label="Add {name.toLowerCase()}"><Icon name={icon} size={20} />{name}</button>
+      <div class={['add', { six: subtitled }]} role="group" aria-label="Add">
+        {#each [['text', 'Text', addText], ['shapes', 'Symbol', addSymbol], ['zoom', 'Zoom', addZoom], ['music', 'Sound', addSound], ['film', 'Clip', () => { player.pause(); query = ''; picker.showModal() }], ...(subtitled ? [['subs', busy() ? `Subtitles ${pct(step[busy()])}` : 'Subtitles', subtitles]] : [])] as [icon, name, go]}
+          <button onclick={go} disabled={loading && icon === 'subs'} aria-label="Add {name.toLowerCase()}"><Icon name={icon} size={20} />{name}</button>
         {/each}
       </div>
       {#if text || zoom || sound || part >= 0}
@@ -789,6 +909,10 @@
             {#if edit.segments.length > 1}<div class="pair"><button onclick={() => shift(-1)} disabled={part < 1}><Icon name="left" size={16} />Earlier</button><button onclick={() => shift(1)} disabled={part === edit.segments.length - 1}>Later<Icon name="right" size={16} /></button></div>{/if}
           {/if}
         </div>
+      {:else if subbing}
+        <SubsPanel list={cues.map((x) => ({ id: x.id, who: x.who, text: x.text, at: x.start }))} look={edit.subs.style} chosen={cue?.id} {spoken} {pick} add={addCue} {remove} done={() => (sel = null)} set={setLook}
+          say={(id, text) => { const x = byId(id); mark('cue' + x.q); swap(reworded(mine(x), text)) }} speaker={(id, who) => { mark(); swap({ ...mine(byId(id)), who }) }}
+          again={s.config.beta && !nested ? () => { player.pause(); subs.show(choices[0].id) } : null} />
       {:else if snd}
         {@const pt = snd.p.points[sel.point]}
         <div class="props"><div class="ph"><h3>{snd.name}, {(Math.min(snd.p.b, snd.g.end) - Math.max(snd.p.a, snd.g.start)).toFixed(1)} s</h3><button class="plain square" aria-label="Done" title="Done" onclick={() => (sel = null)}><Icon name="check" /></button></div>
@@ -807,7 +931,7 @@
       {:else}
         <p class="soft hint">Click anything on the timeline to change it. Your edit is remembered, and the full clip is never changed.</p>
       {/if}
-      {#if hasMic && !(text || zoom || sound)}
+      {#if hasMic && !(text || zoom || sound || subbing)}
         <label class="clean"><Icon name="sparkle" /><span>Clean up mic<small>{cleaning ? 'Removing noise' : 'Removes fans, typing and other background noise'}</small></span>
           <input type="checkbox" class="switch" checked={edit.clean_mic} onchange={(e) => cleanMic(e.target.checked)} /></label>
         {#if edit.clean_mic}<div class="strength"><Slider label="Strength" min={10} max={100} step={5} value={edit.clean_percent} show={(v) => v + '%'} change={(v) => { mark('clean'); edit.clean_percent = v; player.setClean() }} /></div>{/if}
@@ -819,7 +943,7 @@
     <button class="play" onclick={() => (playing ? player.pause() : player.play())} disabled={loading} aria-label={playing ? 'Pause' : 'Play'} title="Space"><Icon name={playing ? 'pause' : 'play'} size={20} /></button>
     <span class="clock">{clock(pos)} <span class="soft">/ {clock(total)}</span></span>
     <button onclick={split} disabled={!canSplitSel} title="{lane || sound ? 'Splits only this sound' : 'Splits picture and sound'} (S)"><Icon name="split" />{lane || sound ? 'Split sound' : 'Split'}</button>
-    <button onclick={remove} disabled={!(text || zoom || sound || snd) && (part < 0 || edit.segments.length < 2)} title="Delete"><Icon name="trash" />Delete</button>
+    <button onclick={remove} disabled={!(text || zoom || sound || snd || cue) && (part < 0 || edit.segments.length < 2)} title="Delete"><Icon name="trash" />Delete</button>
     <span class="grow"></span>
     <label class="cuts"><input type="checkbox" class="switch" bind:checked={showCuts} />Show cuts</label>
     <div class="zoomer2" role="group" aria-label="Timeline zoom" title="Ctrl or Shift + scroll wheel">
@@ -834,7 +958,7 @@
     <div class="names">
       <div class="r0"></div>
       <div class="r1"><Icon name="film" size={16} />Clip</div>
-      {#each groups as g (g.name)}<div class={['r2', g.icon]} style="height:{g.count * 30 - 2}px"><Icon name={g.icon} size={16} />{g.name}</div>{/each}
+      {#each groups as g (g.name)}<div class={['r2', g.icon]} style="height:{g.count * 30 - 2}px"><Icon name={g.icon} size={16} />{#if g.kind === 'cue'}<button class="link" onclick={() => (sel = { kind: 'subs' })}>{g.name}</button>{:else}{g.name}{/if}</div>{/each}
       {#each tracks as t (t.id)}
         {@const v = edit.volumes[t.id] ?? 1}
         <div class="r3"><span class="who" style="color:var(--{t.kind})" title={t.name}><Icon name={t.kind} size={16} /><span>{t.name}</span></span>
@@ -864,10 +988,11 @@
       {#each groups as g (g.name)}<div class="r2 parts" style="height:{g.count * 30 - 2}px">
         {#each g.rows as { t, k } (t.id)}
           {@const [a, b] = ramps(t, t.end - t.start)}
-          <div class={['txt', g.kind, g.icon, { on: sel?.kind === g.kind && sel.id === t.id }]} style="top:{k * 30}px;left:{toX(t.start) * scale}px;width:{Math.max(2, (toX(t.end, true) - toX(t.start)) * scale)}px" onpointerdown={(e) => moveText(e, t, null, g.kind)}>
+          {@const go = (e, side) => (g.kind === 'cue' ? moveCue(e, t, side) : moveText(e, t, side, g.kind))}
+          <div class={['txt', g.kind, g.icon, { on: sel?.kind === g.kind && sel.id === (t.q ?? t.id) }]} style="{g.kind === 'cue' ? `--c:${edit.subs?.style[t.who]};` : ''}top:{k * 30}px;left:{toX(t.start) * scale}px;width:{Math.max(2, (toX(t.end, true) - toX(t.start)) * scale)}px" onpointerdown={(e) => go(e, null)}>
             {#if g.kind === 'sound'}<canvas use:loudness={() => t}></canvas>{/if}
             <u style="width:{a}px"></u><u class="out" style="width:{b}px"></u>
-            <b onpointerdown={(e) => moveText(e, t, 'start', g.kind)}></b><span>{g.kind === 'zoom' ? t.scale.toFixed(1) + '×' : g.kind === 'sound' ? t.name : t.text}</span><b class="r" onpointerdown={(e) => moveText(e, t, 'end', g.kind)}></b>
+            <b onpointerdown={(e) => go(e, 'start')}></b><span>{g.kind === 'zoom' ? t.scale.toFixed(1) + '×' : g.kind === 'sound' ? t.name : t.text}</span><b class="r" onpointerdown={(e) => go(e, 'end')}></b>
           </div>
         {/each}
       </div>{/each}
@@ -894,16 +1019,19 @@
 </div>
 
 <dialog bind:this={picker} onclick={(e) => e.target === picker && picker.close()}>
-  <div class="pick"><div class="ph"><h2>Add a clip to the end</h2><button class="plain square" aria-label="Close" onclick={() => picker.close()}><Icon name="close" /></button></div>
-    <div class="grid">{#each s.clips as c (c.file)}<button onclick={() => add(c)}>{#if c.thumb}<img src={src(c.thumb)} alt="" />{/if}<span>{c.title}</span><span class="soft">{time(c.seconds)}</span></button>{/each}</div></div>
+  <div class="pick"><div class="ph"><h2>Add a clip to the end</h2>{#if s.clips.length > 1}<Search bind:value={query} />{/if}<button class="plain square" aria-label="Close" onclick={() => picker.close()}><Icon name="close" /></button></div>
+    <div class="grid">{#each s.clips.filter((c) => matches(c, query)) as c (c.file)}<button onclick={() => add(c)}>{#if c.thumb}<img src={src(c.thumb)} alt="" />{/if}<span>{c.title}</span><span class="soft">{time(c.seconds)}, {new Date(c.created).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</span></button>{:else}<p class="soft">No clips match “{query.trim()}”.</p>{/each}</div></div>
 </dialog>
+
+{#if !nested}<SubsDialog bind:this={subs} {lang} {setLang} {choices} {hear} done={() => (sel = { kind: 'subs' })} wait="You can close this and go on editing, but keep this clip open."
+  what="It listens to your microphone and Discord in your clip. The subtitles become part of the video you save or share." />{/if}
 
 <dialog class="asking" bind:this={asking} onclick={(e) => e.target === asking && asking.close()}>
   <div class="pick"><h2>Use your changes?</h2><p class="soft">You changed this video. The compilation still has it the way it was.</p>
     <div class="row"><button onclick={() => { asking.close(); nested.leave() }}>Throw away</button><button class="main" onclick={() => { asking.close(); complete() }}><Icon name="check" />Complete</button></div></div>
 </dialog>
 
-{#if job}<div class="busy" role="status"><div><h2>Saving your clip</h2><div class="bar"><i style="width:{job.value * 100}%"></i></div><button onclick={() => call('cancel_export')}>Cancel</button></div></div>{/if}
+{#if job}<div class="busy" role="status"><div><h2>Saving your clip</h2><div class="bar"><i style="width:{job.value * 100}%"></i></div><button onclick={() => { job.stop = true; call('cancel_export') }}>Cancel</button></div></div>{/if}
 
 <style>
   .editor { height: 100%; display: flex; flex-direction: column; }
@@ -916,6 +1044,7 @@
   .work { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 268px; gap: 16px; padding: 0 20px; }
   aside { background: var(--raised); border-radius: 14px; padding: 12px; overflow-y: auto; min-height: 0; }
   .add { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; } .add button { flex-direction: column; gap: 4px; padding: 8px 0 6px; font-size: 12px; background: none; border-color: transparent; } .add button:hover { background: var(--hover); }
+  .add.six { grid-template-columns: repeat(3, 1fr); }
   .props { border-top: 1px solid var(--line); margin-top: 10px; padding: 10px 4px 4px; display: grid; gap: 12px; } .props p { font-size: 13px; line-height: 1.4; } .hint { font-size: 14px; padding: 14px 6px; border-top: 1px solid var(--line); margin-top: 10px; }
   .props .ph { margin: 0; } .ph h3 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; } .props .square { width: 32px; height: 32px; }
   .strength { padding: 8px 4px 4px; }
@@ -960,6 +1089,8 @@
   .zoomer2 { display: flex; align-items: center; } .zoomer2 input { width: 90px; } @media (max-width: 1000px) { .zoomer2 input { display: none; } }
   .part, .txt { position: absolute; top: 0; bottom: 0; border-radius: 8px; background: var(--hover); border: 1px solid #4a4e57; overflow: hidden; display: flex; align-items: center; box-shadow: inset -1px 0 0 var(--bg); }
   .txt.zoom { background: #24353b; border-color: #3d5a64; } .txt.text { background: #38322a; border-color: #5d5240; } .txt.shapes { background: #3a2a2d; border-color: #633f45; } .txt.music { background: #322b3c; border-color: #53456a; }
+  .txt.subs { background: color-mix(in srgb, var(--c) 16%, var(--bg)); border-color: color-mix(in srgb, var(--c) 55%, var(--bg)); } .txt.txt.on { border-color: var(--hot); } .txt.subs span { padding: 0 11px; }
+  .link { background: none; border: 0; padding: 0; font-size: 14px; } .link:hover:not(:disabled) { background: none; text-decoration: underline; }
   .part.part { background: none; border: 2px solid #d8d5cf; border-radius: 7px; align-items: flex-end; box-shadow: none; }
   .part.part span { padding: 0 6px; margin: 0 0 4px 14px; font-size: 12px; background: #17181cd0; border-radius: 4px; text-shadow: none; }
   .part.part.on { border-color: var(--hot); }

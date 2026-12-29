@@ -3,14 +3,16 @@
   import { invoke } from '@tauri-apps/api/core'
   import { SvelteMap } from 'svelte/reactivity'
   import { s, call, src, time, note } from './store.svelte.js'
-  import { c, open, tidy, mark, undo, redo, forget, uid, playing, length, addClips, addFiles, editItem, voices, startOver } from './comp.svelte.js'
+  import { c, open, tidy, mark, undo, redo, forget, uid, playing, length, addClips, addFiles, editItem, voices, hear, waiting, startOver } from './comp.svelte.js'
   import { Reel, drawItem, drawFaded, fadeAt, fit, shapePath, SHAPES } from './player.js'
-  import { WHO, showing, pictures, drawSubs, reworded, retimed } from './subs.js'
-  import { png } from './request.js'
+  import { COLORS, showing, pictures, strips as drawStrips, drawSubs, reworded, retimed } from './subs.js'
+  import { png } from './png.js'
+  import { step, busy } from './speech.svelte.js'
   import Icon from './Icon.svelte'
   import Slider from './Slider.svelte'
   import Picker from './Picker.svelte'
   import SubsDialog from './SubsDialog.svelte'
+  import SubsPanel from './SubsPanel.svelte'
   import SaveDialog from './SaveDialog.svelte'
 
   const p = $derived(c.p)
@@ -35,7 +37,16 @@
   const sound = $derived(sel?.kind === 'sound' ? p.sounds.find((x) => x.id === sel.id) : null)
   const cue = $derived(sel?.kind === 'cue' ? cues.find((x) => x.q.id === sel.id) : null)
   const speakers = $derived(['you', 'friends', 'other'].filter((w) => cues.some((x) => x.q.who === w)))
-  const quiet = $derived(!!Object.keys(c.step).length)
+  // ---- which videos to make subtitles for ----
+  let asked = $state(null) // the video that was selected
+  const mine = $derived(asked && items.find((i) => i.id === asked)), made = $derived(items.some((i) => i.heard)), unheard = $derived(items.filter((i) => !i.heard))
+  const lost = (l) => l.reduce((n, i) => n + i.cues.length, 0)
+  const choices = $derived([
+    ...(mine ? [{ id: 'one', name: 'Only this video', small: mine.title, lost: lost([mine]) }] : []),
+    ...(made ? [{ id: 'new', name: 'Only new videos', small: unheard.length ? `${unheard.length} without subtitles. Your changes to the others stay.` : 'Every video already has them', off: !unheard.length, lost: lost(unheard) }] : []),
+    { id: 'all', name: made ? 'Everything again' : 'All videos', small: made ? 'Starts over for the whole timeline' : 'The whole timeline', lost: lost(items) },
+  ])
+  function subtitles() { player.pause(); asked = video?.id ?? null; subs.show(video ? 'one' : made && unheard.length ? 'new' : 'all') }
 
   onMount(() => {
     open().then(() => { tidy(); ready = true }, (e) => note(String(e), true))
@@ -44,7 +55,7 @@
   // The timeline only exists once there are videos.
   $effect(() => { if (!timeline) return; const el = timeline; el.addEventListener('wheel', wheel, { passive: false }); return () => el.removeEventListener('wheel', wheel) })
   // Sounds are opened once, also when undo brings one back.
-  $effect(() => { for (const a of p?.sounds ?? []) if (!player.sounds.has(a.file)) untrack(() => player.loadSound(a.file).then(again, () => { const n = c.p.sounds.length; c.p.sounds = c.p.sounds.filter((x) => x.file !== a.file); if (c.p.sounds.length < n) note(`${a.name} is gone, so it was left out`, true) })) })
+  $effect(() => { for (const a of p?.sounds ?? []) if (!player.sounds.has(a.file)) untrack(() => player.loadSound(a.file).then(again, () => { const n = c.p.sounds.length; c.p.sounds = c.p.sounds.filter((x) => x.file !== a.file); if (c.p.sounds.length < n) note(`${a.name} is gone, so it was left out`, true, 'a sound of the compilation is gone') })) })
   // Stay inside the video, and restart the sound, when something changed under the playhead.
   const shape = $derived(items.map((i) => `${i.id} ${playing(i).file}`).join())
   $effect(() => { void shape; untrack(() => { if (ready) player.seek(Math.min(pos, total)) }) })
@@ -303,49 +314,38 @@
     e.preventDefault()
   }
   function icon(cv, k) { const g = cv.getContext('2d'); g.translate(20, 20); g.scale(13, 13); g.lineWidth = 0.26; g.lineCap = g.lineJoin = 'round'; g.strokeStyle = '#f1eee8'; g.stroke(shapePath(k)) }
-  /// The line being spoken stays in view in the list.
   const spoken = $derived(cues.findLast((x) => pos >= x.a - 1e-6 && pos < x.b)?.q.id)
-  function follow(el, id) { const go = (v) => { if (v === spoken || v === cue?.q.id) el.scrollIntoView({ block: 'nearest' }) }; $effect(() => go(id())) }
+  const byId = (id) => cues.find((x) => x.q.id === id)
+  function pick(id) { const x = byId(id); sel = { kind: 'cue', id }; if (!on || spoken !== id) player.seek(x.a + 0.01) }
   const secs = (v) => (v ? v.toFixed(2).replace(/0$/, '') + ' s' : 'Off'), pct = (v) => Math.round(v * 100) + '%'
   const clock = (t) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`
-  const COLORS = [['#ffffff', 'White'], ['#ff2d2d', 'Red'], ['#ffd84d', 'Yellow'], ['#5fd3a4', 'Green'], ['#7cc4ff', 'Blue'], ['#a9b0ff', 'Lilac'], ['#111111', 'Black']]
 
   // ---- saving ----
   /// Draws every text and subtitle, sends them over and returns what the exporter needs.
   async function order(W, H, stopped) {
     let n = 0, batch = []
     const send = async (last) => { if (batch.length >= 12 || (last && batch.length)) { const from = n - batch.length; await invoke('comp_pictures', { from, pngs: batch }); batch = [] } if (stopped()) throw 'Cancelled' }
-    const put = async (cv) => { batch.push(png(cv)); n++; await send(); return n - 1 }
+    const put = async (data) => { batch.push(data); n++; await send(); return n - 1 }
     const make = (w, h) => { const cv = document.createElement('canvas'); cv.width = w; cv.height = h; return [cv, cv.getContext('2d', { willReadFrequently: true })] }
     const [big, g] = make(W, H), shown = []
     for (const x of texts) {
       if (!x.t.text.trim()) continue
       g.clearRect(0, 0, W, H); drawItem(g, W, H, x.t)
-      shown.push({ png: await put(big), a: x.a, b: x.b, t: x.t })
+      shown.push({ png: await put(png(big)), a: x.a, b: x.b, t: x.t })
     }
     const style = $state.snapshot(p.style), frames = items.map((i) => pictures($state.snapshot(i.cues), style.mode, length(i)))
-    // Subtitles only take a strip of the picture, which makes hundreds of them quick to save.
-    let top = H, bottom = 0, blank = null
-    for (const f of frames.flat()) { const b = drawSubs(g, W, H, style, f.show); if (b) { top = Math.min(top, b.y); bottom = Math.max(bottom, b.y + b.h) } }
-    const known = new Map()
-    if (bottom > top) {
-      top = Math.max(0, Math.floor(top)) & ~1; bottom = Math.min(H, Math.ceil(bottom / 2) * 2)
-      const [cv, q] = make(W, bottom - top)
-      blank = [await put(cv), top]
-      q.translate(0, -top)
-      for (const f of frames.flat()) if (!known.has(f.key)) { q.clearRect(0, top, W, bottom - top); drawSubs(q, W, H, style, f.show); known.set(f.key, await put(cv)) }
-    }
+    const s = await drawStrips(frames.flat(), W, H, style, put)
     await send(true)
     const parts = items.map((i, k) => {
       const s0 = starts[k], s1 = s0 + length(i)
       return {
         file: playing(i).file,
         overlays: shown.filter((x) => x.a < s1 - 1e-3 && x.b > s0 + 1e-3).map((x) => ({ png: x.png, start: Math.max(0, x.a - s0), end: x.b > s1 - 1e-3 && (x.b > s1 + 1e-3 || !x.t.fade_out) ? s1 - s0 + 1 : x.b - s0, fade_in: x.a >= s0 - 1e-3 ? x.t.fade_in : 0, fade_out: x.b <= s1 + 1e-3 ? x.t.fade_out : 0 })),
-        subtitles: frames[k].map((f) => ({ png: known.get(f.key), start: f.start, end: f.end })),
+        subtitles: frames[k].map((f) => ({ png: s.of(f), start: f.start, end: f.end })),
       }
     })
     const sounds = p.sounds.filter((a) => a.start < total).map((a) => ({ file: a.file, start: a.start, offset: a.offset, seconds: Math.min(a.end, total) - a.start, volume: a.volume, fade_in: a.fade_in, fade_out: a.fade_out }))
-    return { parts, sounds, blank }
+    return { parts, sounds, blank: s && [s.blank, s.top] }
   }
 </script>
 
@@ -358,7 +358,7 @@
       <input type="text" value={p.title} oninput={(e) => set(p, 'title', e.target.value)} aria-label="Name" onkeydown={(e) => e.key === 'Enter' && e.target.blur()} maxlength="80" spellcheck="false" />
       <button onclick={() => picker.show()}><Icon name="plus" />Add clips</button><button onclick={addFiles} disabled={!!c.adding}><Icon name="file" />Add external</button>
       <button onclick={shuffle} disabled={items.length < 2}><Icon name="shuffle" />Randomize order</button>
-      <button onclick={() => { player.pause(); subs.show(video) }}><Icon name="subs" />{quiet ? `Subtitles ${pct(c.step.listen ?? c.step.speech ?? 0)}` : 'Subtitles'}</button>
+      <button onclick={subtitles}><Icon name="subs" />{busy() ? `Subtitles ${pct(step[busy()])}` : 'Subtitles'}</button>
       <span class="grow"></span>
       <button class="main" onclick={() => { player.pause(); saver.show() }} disabled={!!c.adding}><Icon name="check" />Complete</button>
     {/if}
@@ -411,22 +411,9 @@
           <Slider label="Fade in" max={10} step={0.1} value={sound.fade_in} show={secs} change={(v) => set(sound, 'fade_in', v)} done={again} /><Slider label="Fade out" max={10} step={0.1} value={sound.fade_out} show={secs} change={(v) => set(sound, 'fade_out', v)} done={again} />
           <p class="soft">Sounds stay where they are when you change the order of the videos.</p></div>
       {:else if cues.length && (cue || sel?.kind === 'subs')}
-        <div class="props subs"><div class="ph"><h3>Subtitles</h3><button class="plain square" aria-label="Done" title="Done" onclick={() => (sel = null)}><Icon name="check" /></button></div>
-          <div class="seg fill" role="group" aria-label="Look">{#each [['lines', 'Lines'], ['words', 'Word by word']] as [k, name]}<button aria-pressed={p.style.mode === k} onclick={() => { if (p.style.mode !== k) { mark(); p.style.mode = k } }}>{name}</button>{/each}</div>
-          <Slider label="Size" min={0.03} max={0.12} step={0.0025} value={p.style.size} show={(v) => (v * 100).toFixed(1).replace('.0', '') + '%'} change={(v) => set(p.style, 'size', v)} />
-          {#each speakers as w}<div class="who"><span>{WHO[w]}</span><div class="swatches" role="group" aria-label="{WHO[w]} colour">{#each COLORS as [v, name]}<button style="background:{v}" aria-label={name} title={name} aria-pressed={p.style[w] === v} onclick={() => { mark(); p.style[w] = v }}></button>{/each}</div></div>{/each}
-          <p class="soft">Drag them on the picture to move them.</p>
-          <div class="lines">
-            {#each cues as x (x.q.id)}
-              <div class={['line', { on: cue?.q.id === x.q.id, now: spoken === x.q.id }]} use:follow={() => x.q.id} style="--c:{p.style[x.q.who]}">
-                <span class="soft">{clock(x.a)}</span>
-                <textarea rows={Math.max(1, Math.ceil(x.q.text.length / 25))} value={x.q.text} aria-label="Subtitle at {clock(x.a)}" onfocus={() => { sel = { kind: 'cue', id: x.q.id }; if (!on || spoken !== x.q.id) player.seek(x.a + 0.01) }} oninput={(e) => { mark('cue' + x.q.id); swap(x, reworded($state.snapshot(x.q), e.target.value)) }} onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.target.closest('.line').nextElementSibling?.querySelector('textarea')?.focus() } }}></textarea>
-                {#if cue?.q.id === x.q.id}<select aria-label="Who says it" value={x.q.who} onchange={(e) => { mark(); swap(x, { ...$state.snapshot(x.q), who: e.target.value }) }}>{#each Object.entries(WHO) as [k, name]}<option value={k}>{name}</option>{/each}</select>
-                  <button class="plain square" aria-label="Delete subtitle" title="Delete" onclick={remove}><Icon name="trash" size={16} /></button>{/if}
-              </div>
-            {/each}
-          </div>
-          <button onclick={addCue}><Icon name="plus" size={16} />Add one here</button></div>
+        <SubsPanel list={cues.map((x) => ({ id: x.q.id, who: x.q.who, text: x.q.text, at: x.a }))} look={p.style} chosen={cue?.q.id} {spoken} {pick} add={addCue} {remove} done={() => (sel = null)}
+          say={(id, text) => { mark('cue' + id); const x = byId(id); swap(x, reworded($state.snapshot(x.q), text)) }} speaker={(id, who) => { mark(); const x = byId(id); swap(x, { ...$state.snapshot(x.q), who }) }}
+          set={(k, v, tag) => { mark(tag); p.style[k] = v }} />
       {:else}
         <p class="soft hint">Click a video to edit or remove it, and drag it to change the order. Your compilation is remembered, and your videos are never changed.</p>
       {/if}
@@ -486,7 +473,9 @@
 </div>
 
 <Picker bind:this={picker} add={addClips} />
-<SubsDialog bind:this={subs} done={() => (sel = { kind: 'subs' })} />
+<SubsDialog bind:this={subs} lang={p.lang} setLang={(v) => (c.p.lang = v)} {choices} waiting={waiting()} done={() => (sel = { kind: 'subs' })} wait="You can close this and go on."
+  hear={(scope, download) => hear((scope === 'one' ? [mine] : scope === 'new' ? unheard : items).filter(Boolean).map((i) => i.id), download)}
+  what="It listens to your microphone and Discord, or to everything in videos from elsewhere." />
 <SaveDialog bind:this={saver} {order} {total} fresh={() => { startOver(); sel = null; player.seek(0) }} />
 {/if}
 {#if c.adding}<div class="adding" role="status"><span>Adding {c.adding.name}{c.adding.left > 1 ? ` and ${c.adding.left - 1} more` : ''}{c.adding.value ? `, ${pct(c.adding.value)}` : ''}</span><button onclick={() => call('comp_cancel', { kind: 'import' })}>Stop</button></div>{/if}
@@ -514,11 +503,6 @@
   textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; resize: none; width: 100%; }
   .shapes { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; } .shapes button { padding: 7px 0; background: var(--bg); } .shapes [aria-pressed='true'] { background: var(--hover); border-color: var(--text); } .shapes canvas { width: 20px; height: 20px; display: block; }
   .swatches { display: flex; gap: 9px; padding: 2px; } .swatches button { width: 22px; height: 22px; padding: 0; border-radius: 50%; } .swatches [aria-pressed='true'] { outline: 2px solid var(--text); outline-offset: 2px; }
-  .who { display: flex; justify-content: space-between; align-items: center; font-size: 14px; color: var(--soft); } .who .swatches button { width: 18px; height: 18px; } .who .swatches { gap: 7px; }
-  .lines { display: grid; gap: 4px; }
-  .line { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: start; gap: 4px 6px; padding: 4px; border-radius: 8px; border-left: 3px solid var(--c); } .line.now { background: var(--hover); } .line.on { background: var(--hover); }
-  .line > span { font-size: 12px; font-variant-numeric: tabular-nums; padding-top: 6px; } .line textarea { padding: 4px 8px; font-size: 14px; line-height: 1.35; background: none; border-color: transparent; } .line textarea:hover, .line textarea:focus { background: var(--bg); border-color: var(--line); }
-  .line select { grid-column: 2; grid-row: 2; font-size: 13px; padding: 3px 6px; margin-right: 40px; } .line button { grid-column: 2; grid-row: 2; justify-self: end; width: 30px; height: 30px; }
   .play { width: 44px; height: 44px; padding: 0; border-radius: 50%; background: var(--text); border-color: var(--text); color: var(--bg); } .play:hover:not(:disabled), .play:active:not(:disabled) { background: #fff; border-color: #fff; }
   .clock { font-variant-numeric: tabular-nums; min-width: 122px; }
   .zoomer2 { display: flex; align-items: center; } .zoomer2 input { width: 90px; }

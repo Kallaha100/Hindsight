@@ -8,6 +8,8 @@
   import Slider from './Slider.svelte'
   import Hotkey from './Hotkey.svelte'
   import HowItWorks from './HowItWorks.svelte'
+  import Report from './Report.svelte'
+  let report = $state()
   let speech = $state(null)
   onMount(() => { refresh(); call('speech_info').then((i) => (speech = i)) }) // screens and microphones may have been plugged in since
   let secs = $state(s.config.buffer_secs)
@@ -71,14 +73,19 @@
   </section>
 
   <section><h2><Icon name="sparkle" size={20} />Beta features</h2>
-    <label class="row"><span>Try new features early<small>Adds two tabs. Soundboard plays sounds through your microphone, and Compilation puts clips and other videos together in one. They're still being tested, so expect a few rough edges. Turning this off keeps your sounds and your compilation.</small></span><input type="checkbox" class="switch" checked={s.config.beta} onchange={(e) => update({ beta: e.target.checked })} /></label>
+    <label class="row"><span>Try new features early<small>Adds two tabs and subtitles. Soundboard plays sounds through your microphone, Compilation puts clips and other videos together in one, and the editor can write down what you and your friends say. They're still being tested, so expect a few rough edges. Turning this off keeps everything you made.</small></span><input type="checkbox" class="switch" checked={s.config.beta} onchange={(e) => update({ beta: e.target.checked })} /></label>
     {#if s.config.beta && speech?.ready}<div class="row"><span>Speech recognition for subtitles<small>Takes up {Math.round(speech.bytes / 1e6)} MB. If you remove it, it's downloaded again the next time you make subtitles.</small></span><button onclick={async () => { try { await call('speech_remove') } catch {} speech = await call('speech_info') }}><Icon name="trash" size={16} />Remove</button></div>{/if}
+  </section>
+
+  <section><h2><Icon name="file" size={20} />Help</h2>
+    <div class="row"><span>Something isn't working<small>Makes a text file with your settings, graphics card and the latest errors, to send to whoever gave you Hindsight. You see all of it first, and nothing is sent by itself.</small></span><button onclick={() => report.show()}>Report a problem</button></div>
   </section>
 
   <section><h2><Icon name="info" size={20} />How Hindsight works</h2><HowItWorks />
     {#if s.status.encoder}<p class="soft tech">Encoding with {s.status.encoder}. The buffer is using {Math.round(s.status.buffer_mb)} MB of memory{s.status.dropped ? `, and ${s.status.dropped} frames were skipped` : ''}.</p>{/if}
   </section>
 </div>
+<Report bind:this={report} />
 
 <style>
   .page { max-width: 720px; margin: 0 auto; }

@@ -73,7 +73,7 @@ async fn look(app: &AppHandle) -> Res<()> {
             s.notes = u.as_ref().and_then(|u| u.body.clone()).unwrap_or_default();
         }
     });
-    let u = r?;
+    let u = r.inspect_err(|e| crate::report::log(e))?;
     if let Some(t) = app.tray_by_id("tray") {
         let _ = t.set_tooltip(Some(u.as_ref().map_or("Hindsight".into(), |u| format!("Hindsight, version {} is ready to install", u.version))));
     }
@@ -121,7 +121,7 @@ pub async fn install_update(app: AppHandle) -> Res<()> {
         Ok(b) => b,
         Err(e) => {
             change(&app, |s| s.progress = None);
-            return Err(format!("Couldn't download the update: {e}"));
+            return Err(format!("Couldn't download the update: {e}")); // logged by the window
         }
     };
     if app.state::<App>().is_busy() {
@@ -133,6 +133,8 @@ pub async fn install_update(app: AppHandle) -> Res<()> {
     // Waits for a clip that is just being saved, so it can take a moment.
     let _ = tauri::async_runtime::spawn_blocking(move || h.state::<App>().sup.stop()).await;
     // Starts the installer and ends this program, so it only returns if that failed.
-    let _ = update.install(bytes);
+    if let Err(e) = update.install(bytes) {
+        crate::report::log(&format!("the update wasn't installed: {e}"));
+    }
     app.restart()
 }

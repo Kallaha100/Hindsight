@@ -154,7 +154,13 @@ fn start(app: &AppHandle, clip: Clip, work: Option<Arc<Work>>) -> Res<()> {
                 j.progress = 1.0;
                 j.file = Some(f);
             }
-            Err(e) => j.error = Some(format!("{e:#}")),
+            Err(e) => {
+                let e = format!("{e:#}");
+                if e != "Cancelled" {
+                    crate::report::log(&format!("share: {e}"));
+                }
+                j.error = Some(e);
+            }
         });
     });
     Ok(())
@@ -176,6 +182,9 @@ pub fn set_share_limit(app: AppHandle, st: State<App>, mb: u32) -> Res<()> {
 
 fn show(app: &AppHandle) -> Res<()> {
     if let Some(w) = app.get_webview_window("share") {
+        if crate::aside() {
+            return Ok(());
+        }
         let _ = w.unminimize();
         let _ = w.show();
         return w.set_focus().map_err(|e| e.to_string());
@@ -196,6 +205,9 @@ fn show(app: &AppHandle) -> Res<()> {
         let right = (area.position.x as f64 + area.size.width as f64) / scale;
         let bottom = (area.position.y as f64 + area.size.height as f64) / scale;
         b = b.position(right - w - 32.0, bottom - h - 64.0);
+    }
+    if crate::aside() {
+        b = b.position(-9000.0, -9000.0).focused(false).skip_taskbar(true).always_on_top(false);
     }
     let win = b.build().map_err(|e| e.to_string())?;
     let app = app.clone();
@@ -269,8 +281,12 @@ pub fn share_drag(app: AppHandle, st: State<App>, window: WebviewWindow) -> Res<
 
 #[tauri::command(async)]
 pub fn share_copy(app: AppHandle, st: State<App>) -> Res<()> {
-    let file = ready_file(&st)?;
-    on_main(&app, move || unsafe {
+    copy_file(&app, ready_file(&st)?)
+}
+
+/// Puts a file on the clipboard, as if it was copied in Explorer.
+pub fn copy_file(app: &AppHandle, file: PathBuf) -> Res<()> {
+    on_main(app, move || unsafe {
         let d = data_object(&file).map_err(|e| e.to_string())?;
         // Flushing keeps the file on the clipboard after the app closes.
         OleSetClipboard(&d).and_then(|_| OleFlushClipboard()).map_err(|e| format!("Couldn't copy: {e}"))?;

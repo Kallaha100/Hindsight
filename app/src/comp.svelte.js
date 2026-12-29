@@ -5,6 +5,8 @@ import { listen } from '@tauri-apps/api/event'
 import { s, note, call } from './store.svelte.js'
 import { buildRequest, freshEdit } from './request.js'
 import { STYLE, follow, moved } from './subs.js'
+import { placed } from './place.js'
+import { transcribe, whose } from './speech.svelte.js'
 
 const blank = () => ({ title: 'Compilation', shape: 'wide', fill: false, items: [], sounds: [], style: { ...STYLE }, lang: 'auto', renders: {}, next: 1, out: { quality: 1.5, height: 0, fps: 0 } })
 /// An item: { id, source, title, edit, render, texts, cues, heard }. Times are in seconds of the item.
@@ -12,7 +14,7 @@ export const c = $state({
   p: null, past: [], future: [], editing: null,
   working: {}, // item id -> how far its edit is
   adding: null, // { name, value, left } while files are being opened
-  step: {}, // progress of 'speech', 'listen' and 'save'
+  step: {}, // progress of 'save'
 })
 export const uid = () => ++c.p.next
 /// The file that plays for an item: its finished edit, or else the video itself.
@@ -58,7 +60,7 @@ async function start() {
   c.p = { ...blank(), ...l?.project }
   c.p.style = { ...STYLE, ...c.p.style }
   stored = JSON.stringify(plain(c.p))
-  if (l?.missing.length) note(l.missing.length === 1 ? `${l.missing[0]} is gone, so it was left out` : `${l.missing.length} videos are gone, so they were left out`, true)
+  if (l?.missing.length) note(l.missing.length === 1 ? `${l.missing[0]} is gone, so it was left out` : `${l.missing.length} videos are gone, so they were left out`, true, `${l.missing.length} videos of the compilation are gone`)
   keeping ??= $effect.root(() => { $effect(() => { JSON.stringify(c.p); untrack(remember) }) })
   finish()
 }
@@ -78,7 +80,7 @@ export function tidy() {
   const gone = c.p.items.filter((i) => i.source.file === `${dir}\\${base(i.source.file)}` && !mine.has(i.source.file) && i.source.tracks[0]?.id !== 'outside')
   if (!gone.length) return
   c.p.items = c.p.items.filter((i) => !gone.includes(i)); c.past = []; c.future = []
-  note(gone.length === 1 ? `${gone[0].title} was deleted, so it was left out` : `${gone.length} clips were deleted, so they were left out`, true)
+  note(gone.length === 1 ? `${gone[0].title} was deleted, so it was left out` : `${gone.length} clips were deleted, so they were left out`, true, false)
 }
 export function startOver() { mark(); Object.assign(c.p, { ...blank(), renders: c.p.renders, next: c.p.next, lang: c.p.lang, out: c.p.out }) }
 
@@ -86,7 +88,10 @@ export function startOver() { mark(); Object.assign(c.p, { ...blank(), renders: 
 function put(list) {
   if (!list.length) return
   mark()
-  c.p.items.push(...list.map((x) => ({ id: uid(), source: x.source, title: x.title, edit: x.edit ?? null, render: null, texts: [], cues: [], heard: false })))
+  // The first subtitles bring their looks along.
+  const look = list.find((x) => x.style)?.style
+  if (look && !c.p.items.some((i) => i.cues.length)) c.p.style = { ...STYLE, ...look }
+  c.p.items.push(...list.map((x) => ({ id: uid(), source: x.source, title: x.title, edit: x.edit ?? null, render: null, texts: [], cues: (x.cues ?? []).map((q) => ({ ...q, id: uid() })), heard: !!x.cues })))
   finish()
 }
 const slim = ({ edited, used, bytes, ...clip }) => clip
@@ -96,7 +101,11 @@ export async function addClips(clips) {
     // An edit you started on a clip comes along. From here on the compilation has its own copy.
     const edit = v?.edit && { ...freshEdit(source, s.config.clean_percent), ...v.edit }
     if (edit) edit.segments = edit.segments.map((g) => ({ ...g, file: s.clips.find((k) => k.file.split(/[\\/]/).pop() === g.file.split(/[\\/]/).pop())?.file })).filter((g) => g.file)
-    return { source, title: v?.title || source.title, edit: edit?.segments.length ? edit : null }
+    if (!edit?.segments.length) return { source, title: v?.title || source.title }
+    // Subtitles become part of the compilation, where they can still be changed.
+    const { subs, ...rest } = edit, cues = subs && placed(subs.cues, edit.segments).map(({ who, text, start, end, words }) => ({ who, text, start, end, words }))
+    const plainly = subs && JSON.stringify(rest) === JSON.stringify(freshEdit(source, s.config.clean_percent))
+    return { source, title: v.title || source.title, edit: plainly ? null : rest, cues, style: subs?.style }
   })))
 }
 export async function addFiles() {
@@ -124,7 +133,7 @@ export async function finish() {
     const id = i.id, edit = plain(i.edit), key = JSON.stringify(edit)
     now = id; c.working[id] = 0
     let clip, failed
-    try { clip = await invoke('comp_render', { edit: buildRequest(edit, plain(i.source), i.title || i.source.title) }) } catch (e) { failed = String(e) }
+    try { clip = await invoke('comp_render', { edit: await buildRequest(edit, plain(i.source), i.title || i.source.title) }) } catch (e) { failed = String(e) }
     delete c.working[id]; now = null
     const at = c.p.items.find((x) => x.id === id), same = at && JSON.stringify(plain(at.edit)) === key
     if (clip) {
@@ -134,8 +143,9 @@ export async function finish() {
       c.past = c.past.map(fill); c.future = c.future.map(fill)
       if (same) at.render = r
     } else if (same) {
+      at.cues = follow(plain(at.cues), edit.segments, [{ file: at.source.file, start: 0, end: at.source.seconds }])
       at.edit = null; at.render = null
-      if (failed !== 'Cancelled') note(`The edit of ${at.title} couldn't be used, so the full video is shown. ${failed}`, true)
+      if (failed !== 'Cancelled') note(`The edit of ${at.title} couldn't be used, so the full video is shown. ${failed}`, true, 'an edit in the compilation failed: ' + failed)
     }
   }
   busy = false
@@ -162,17 +172,18 @@ export function complete(edit, title) {
 }
 
 // ---- subtitles ----
-const WHOM = { mic: 'you', discord: 'friends' }
 /// The sound tracks of an item with speech: you and Discord, or everything if Hindsight didn't record it.
-export const voices = (i) => playing(i).tracks.flatMap((t) => { const who = t.id === 'outside' ? 'other' : WHOM[t.kind]; return who ? [{ item: i.id, who, file: playing(i).file, stream: t.stream }] : [] })
+export const voices = (i) => playing(i).tracks.flatMap((t) => { const who = whose(t); return who ? [{ item: i.id, who, file: playing(i).file, stream: t.stream }] : [] })
 /// Downloads speech recognition if needed, then listens to these items. Resolves to how many subtitles were added.
 export async function hear(ids, download) {
+  let files
   try {
-    if (download) { c.step.speech = 0; await invoke('speech_get'); delete c.step.speech }
-    c.step.listen = 0
-    const items = c.p.items.filter((i) => ids.includes(i.id)), files = new Map(items.map((i) => [i.id, playing(i).file])), list = items.flatMap((i) => plain(voices(i)))
-    if (!list.length) throw 'These videos have no microphone or Discord sound to listen to'
-    const r = await invoke('comp_listen', { voices: list, language: c.p.lang })
+    const r = await transcribe(() => {
+      const items = c.p.items.filter((i) => ids.includes(i.id)), list = items.flatMap((i) => plain(voices(i)))
+      files = new Map(items.map((i) => [i.id, playing(i).file]))
+      if (!list.length) throw 'These videos have no microphone or Discord sound to listen to'
+      return list
+    }, c.p.lang, download)
     mark()
     let n = 0
     for (const i of c.p.items) {
@@ -185,5 +196,5 @@ export async function hear(ids, download) {
   } catch (e) {
     if (e !== 'Cancelled') note(String(e), true)
     return -1
-  } finally { delete c.step.speech; delete c.step.listen }
+  }
 }

@@ -7,7 +7,7 @@
   let job = $state(null), message = $state(''), bad = $state(false), down = null, dragging = $state(false)
   const ready = $derived(!!job?.file)
   const mb = $derived(job ? (job.bytes / 1e6).toFixed(1) : '')
-  const say = (t, b = false) => { message = t; bad = b }
+  const say = (t, b = false) => { message = t; bad = b; if (b) invoke('log_problem', { text: 'share: ' + t }).catch(() => {}) }
   const limit = (mb) => { say(''); invoke('set_share_limit', { mb }).catch((x) => say(String(x), true)) }
   listen('share', (e) => { if (!e.payload.file && !e.payload.progress) say(''); job = e.payload })
   invoke('share_info').then((j) => (job ??= j))

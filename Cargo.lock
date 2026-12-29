@@ -1595,6 +1595,7 @@ dependencies = [
  "chrono",
  "parking_lot",
  "recorder",
+ "regex",
  "reqwest",
  "rustls",
  "serde",

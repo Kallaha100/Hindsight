@@ -14,8 +14,16 @@ export class Player {
     this.master = this.ctx.createDynamicsCompressor() // same job as the limiter used when saving
     Object.assign(this.master.threshold, { value: -1 }); this.master.ratio.value = 20; this.master.knee.value = 0; this.master.attack.value = 0.001
     this.master.connect(this.ctx.destination)
-    const loop = () => { this.raf = requestAnimationFrame(loop); this.tick() }
-    loop()
+    this.loop()
+  }
+
+  // Every frame while playing. Otherwise a timer, because asking for frames keeps the GPU drawing at the screen's full speed.
+  loop() {
+    cancelAnimationFrame(this.raf); clearTimeout(this.timer)
+    if (this.closed) return
+    if (this.playing) this.raf = requestAnimationFrame(() => this.loop())
+    else this.timer = setTimeout(() => this.loop(), 33)
+    this.tick()
   }
 
   async load(clip) {
@@ -141,7 +149,7 @@ export class Player {
       this.sources.push(src)
     }
     this.setClean()
-    this.playing = true
+    this.playing = true; this.loop()
   }
 
   /// Sends a source through a volume line. `zero` is when second 0 of its clip would play, `t` where in the clip it begins.
@@ -199,7 +207,7 @@ export class Player {
     }
   }
 
-  close() { this.closed = true; cancelAnimationFrame(this.raf); this.silence(); this.ctx.close(); for (const v of this.videos.values()) { v?.removeAttribute('src'); v?.load() } }
+  close() { this.closed = true; cancelAnimationFrame(this.raf); clearTimeout(this.timer); this.silence(); this.ctx.close(); for (const v of this.videos.values()) { v?.removeAttribute('src'); v?.load() } }
 }
 
 export const FONT = "'Segoe UI Variable Display', 'Segoe UI', sans-serif"

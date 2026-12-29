@@ -56,7 +56,7 @@
   .tab[aria-current] { color: var(--text); background: var(--raised); }
   .state { display: flex; align-items: center; gap: 9px; color: var(--soft); }
   .state i { width: 9px; height: 9px; border-radius: 50%; background: var(--soft); }
-  .state i.on { background: var(--hot); animation: beat 2.4s ease-in-out infinite; } @keyframes beat { 50% { opacity: 0.45; } }
+  .state i.on { background: var(--hot); } /* no endless animation: it keeps the GPU drawing at the screen's full speed */
   main { flex: 1; overflow-y: auto; padding: 8px 28px 32px; }
   .alert { margin: 0 28px 10px; padding: 8px 14px; border-radius: 8px; background: #3a2320; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .news { background: var(--raised); border: 1px solid var(--line); padding-block: 10px; } .news span { white-space: pre-line; max-height: 6em; overflow-y: auto; } .news button { flex: none; }
